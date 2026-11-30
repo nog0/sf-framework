@@ -30,9 +30,14 @@ def parser():
     evaluate.add_argument("--start", type=int)
     evaluate.add_argument("--max-steps", type=int)
     evaluate.add_argument(
-        "--workers", type=int, help="Concurrent task workers (default: config or 1)"
+        "--workers", type=int, help="Concurrent validation and test workers (default: config or 1)"
     )
-    evaluate.add_argument("--output", type=Path)
+    evaluate.add_argument(
+        "--mini-batch-size", type=int, help="Training tasks to run together before Wiki ingestion"
+    )
+    paths = evaluate.add_mutually_exclusive_group()
+    paths.add_argument("--output", type=Path)
+    paths.add_argument("--run-root", type=Path, help="Run directory containing train/, test/ and knowledge/")
     evaluate.add_argument("--resume", action="store_true")
     evaluate.add_argument("--retry-errors", action="store_true")
     tasks = commands.add_parser("tasks", help="List actual ids from an official split")
@@ -46,6 +51,13 @@ def parser():
     setup.add_argument("--catalog", choices=["full", "small"], default="full")
     doctor = commands.add_parser("doctor", help="Inspect installed tools; makes no model calls")
     doctor.add_argument("--config", type=Path)
+    learn = commands.add_parser("learn", help="Update knowledge from scored historical attempts")
+    learn.add_argument("--config", type=Path, required=True)
+    learn.add_argument("--from-run", type=Path, required=True)
+    learn.add_argument(
+        "--attempt-dir", type=Path, action="append",
+        help="Select an attempt directory from --from-run (repeatable)",
+    )
     auth = commands.add_parser("auth", help="Delegate authentication to the official Codex CLI")
     auth_sub = auth.add_subparsers(dest="action", required=True)
     for action in ["login", "status"]:
@@ -100,6 +112,7 @@ def main(argv=None):
                 "python": sys.version,
                 "python_executable": sys.executable,
                 "codex": shutil.which("codex"),
+                "qmd": shutil.which("qmd"),
                 "java": shutil.which("java"),
             }
             for package in [
@@ -124,6 +137,12 @@ def main(argv=None):
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
         config = load_config(args.config.resolve())
+        if args.command == "learn":
+            from sf_framework.evolution import learn_from_run
+
+            revision = learn_from_run(config, args.from_run.resolve(), attempt_dirs=args.attempt_dir)
+            print(json.dumps({"wiki_revision": revision}))
+            return 0
         if args.command == "tasks":
             from sf_framework.registry import task_suite
 
@@ -140,6 +159,8 @@ def main(argv=None):
         ]:
             if arg is not None:
                 setattr(config.run, field, arg)
+        if args.mini_batch_size is not None:
+            config.learning.mini_batch_size = args.mini_batch_size
         if args.all:
             config.run.episodes = None
         if args.task_id:
@@ -147,7 +168,10 @@ def main(argv=None):
                 raise ValueError("--task-id cannot be combined with --all, --episodes or --start")
             config.run.task_ids = args.task_id
         if args.output:
+            config.run.root = None
             config.run.output = str(args.output.resolve())
+        if args.run_root:
+            config.run.root = str(args.run_root.resolve())
         if args.model:
             config.agent.model = args.model
         for value, name in [

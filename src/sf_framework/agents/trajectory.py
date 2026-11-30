@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from sf_framework.core import fingerprint
+from sf_framework.progress import current_task
+
+TOOL_RESULT_PREVIEW_LIMIT = 1200
 
 
 @dataclass
@@ -36,6 +39,14 @@ def _tool_output(item: dict) -> tuple[str | None, Any]:
     if item.get("type", "").endswith("_call_output"):
         return item.get("call_id"), item.get("output")
     return None, None
+
+
+def _tool_result_preview(content: str) -> str:
+    if len(content) <= TOOL_RESULT_PREVIEW_LIMIT:
+        return content
+    tail_size = TOOL_RESULT_PREVIEW_LIMIT // 2
+    head_size = TOOL_RESULT_PREVIEW_LIMIT - tail_size - 1
+    return f"{content[:head_size]}…{content[-tail_size:]}"
 
 
 def _model_tool_outputs(
@@ -142,6 +153,7 @@ class AgentTrajectory:
         self.events: list[dict] = []
         self.tools: dict[str, dict] = {}
         self.tool_results: dict[str, str] = {}
+        self.activity = current_task.get()
 
     def message(self, speaker: str, text: str) -> None:
         if text:
@@ -155,16 +167,20 @@ class AgentTrajectory:
             "kind": "execute",
             "title": f"{tool}: {action}" if isinstance(action, str) else tool,
             "status": "in_progress",
-            "content": [],
+            "tool_result_preview": None,
             "tool": tool,
             "arguments": arguments,
         }
         self.events.append(event)
         self.tools[call_id] = event
+        if self.activity is not None:
+            self.activity.start_tool(call_id, tool, arguments)
 
     def finish_tool(self, call_id: str, status: str) -> None:
         if call_id in self.tools:
             self.tools[call_id]["status"] = status
+            if self.activity is not None:
+                self.activity.finish_tool(call_id, status)
 
     def record_tool_result(self, call_id: str, content: str) -> None:
         self.tool_results[call_id] = content
@@ -222,6 +238,7 @@ class AgentTrajectory:
                 call_index[current[0]]["tool_call_ids"].append(tool_id)
             event["result_ref"] = None
             if tool_id in result_keys:
+                event["tool_result_preview"] = _tool_result_preview(self.tool_results[tool_id])
                 key = result_keys[tool_id]
                 location = model_outputs.get(key)
                 if location is not None and result_counts[key] == 1:

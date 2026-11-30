@@ -3,13 +3,18 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from rich.console import Console
 from test_agents import fake_codex
 from test_core import CounterEnv
 
+import sf_framework.progress as progress
 import sf_framework.runner as runner
+from sf_framework.agents.trajectory import AgentTrajectory
 from sf_framework.config import Config, TaskConfig, load_config
 from sf_framework.core import AgentResult, EpisodeCancelled, EpisodeSession
 
@@ -153,7 +158,7 @@ def test_interrupt_saves_partial_tasks_then_resumes_with_different_workers(tmp_p
         assert (episode / "attempt_002/result.json").exists()
 
 
-def test_parallel_native_codex_processes_and_default_model_resolution(tmp_path, monkeypatch):
+def test_parallel_native_codex_processes_and_default_model_resolution(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
     monkeypatch.setattr(runner, "task_suite", lambda _: FourTaskSuite())
     config = fixture_config(tmp_path)
@@ -164,7 +169,90 @@ def test_parallel_native_codex_processes_and_default_model_resolution(tmp_path, 
     result = runner.run(config)
     assert result["successes"] == 4 and result["complete"]
     assert {r["agent"]["model"] for r in result["results"]} == {"native-test"}
-    assert all(r["tool_calls"] == 2 for r in result["results"])
+    assert all(r["tool_calls"] == r["steps"] == 1 for r in result["results"])
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.count("score=1.000") == 4
+    assert "sf_step" not in captured.err and "\x1b" not in captured.err
+
+
+def test_live_console_refreshes_tools_for_multiple_workers(tmp_path, monkeypatch):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    visible = threading.Event()
+
+    class Terminal(StringIO):
+        def write(self, frame):
+            if "action-a" in frame and "action-b" in frame:
+                visible.set()
+            return super().write(frame)
+
+    class Driver:
+        def run(self, session, output):
+            trace = AgentTrajectory()
+            trace.start_tool("test", "sf_step", {"action": f"action-{session.task_id}"})
+            assert visible.wait(5), "both active tasks should be visible together"
+            trace.finish_tool("test", "completed")
+            session.call("sf_step", {"action": "finish"})
+            return AgentResult("completed")
+
+    terminal = Terminal()
+    console = Console(file=terminal, force_terminal=True, width=110, height=30)
+    monkeypatch.setattr(progress, "Console", lambda **_: console)
+    monkeypatch.setattr(runner, "task_suite", lambda _: FourTaskSuite())
+    monkeypatch.setattr(runner, "agent", lambda _: Driver())
+    config = fixture_config(tmp_path)
+    config.run.episodes = 2
+    result = runner.run(config)
+    assert result["successes"] == 2
+    output = terminal.getvalue()
+    assert "2/2 complete" in output
+    assert "Est. total" in output and "Remaining 0:00" in output
+    assert "\x1b[2K" in output and "\x1b[?25h" in output
+
+
+def test_progress_bounds_the_box_and_estimates_from_new_completed_tasks(monkeypatch):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    console = Console(file=StringIO(), force_terminal=True, width=160, height=30)
+    monkeypatch.setattr(progress, "Console", lambda **_: console)
+    now = 100.0
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: now))
+    reused = {"agent_status": "completed", "success": True}
+    run = progress.RunProgress("spreadsheetbench2/test", 14, 4, {0: reused, 1: reused})
+
+    def row(index, status):
+        return {
+            "episode_index": index, "task_id": "Financial_Model/07_05",
+            "agent_status": status, "success": status == "completed", "score": 1.0,
+        }
+
+    def lines():
+        return [
+            "".join(segment.text for segment in line)
+            for line in console.render_lines(run.render(), pad=False)
+        ]
+
+    run.start_task("worker", 2, "Financial_Model/07_05").start_tool("one", "sf_exec", {})
+    run.record_result(row(2, "interrupted"))
+    now = 110.0
+    before = lines()
+    assert "2/14 complete" in " ".join(before) and "1 interrupted" in " ".join(before)
+    assert any("Est. total —" in line for line in before)
+    for index in range(3, 7):
+        run.record_result(row(index, "completed"))
+    now = 120.0
+
+    frame = lines()
+    assert "6/14 complete" in " ".join(frame) and "1 interrupted" in " ".join(frame)
+    assert "Elapsed 0:20  ·  Est. total 1:00  ·  Remaining 0:40" in frame
+    box_top = next(line for line in frame if line.startswith("╭"))
+    assert len(box_top) <= 100 and box_top.endswith("╮")
+    assert any(line.startswith("│") and "Financial_Model/07_05" in line for line in frame)
+    assert any(line.startswith("╰") and line.endswith("╯") for line in frame)
+    console.width = 72
+    narrow_frame = lines()
+    assert all(len(line) <= 72 for line in narrow_frame)
+    assert any(line.startswith("╭") and line.endswith("╮") for line in narrow_frame)
+    assert any(line.startswith("╰") and line.endswith("╯") for line in narrow_frame)
 
 
 @pytest.mark.parametrize("workers", [0, -1, True, 1.5, "2"])
@@ -175,10 +263,21 @@ def test_invalid_worker_counts_rejected(workers):
         config.validate()
 
 
-def test_worker_count_in_toml(tmp_path):
+@pytest.mark.parametrize("size", [0, -1, True, 1.5, "2"])
+def test_invalid_mini_batch_sizes_rejected(size):
+    config = Config()
+    config.learning.mini_batch_size = size
+    with pytest.raises(ValueError, match="learning.mini_batch_size must be a positive integer"):
+        config.validate()
+
+
+def test_scheduling_settings_in_toml(tmp_path):
     path = tmp_path / "test.toml"
-    path.write_text("[run]\nworkers=4\n")
-    assert load_config(path).run.workers == 4
+    path.write_text("[run]\nworkers=4\n[learning]\nmini_batch_size=2\nbatch_size=6\n")
+    config = load_config(path)
+    assert config.run.workers == 4
+    assert config.learning.mini_batch_size == 2
+    assert config.learning.batch_size == 6
 
 
 def test_cancelled_session_executes_no_further_actions(tmp_path):

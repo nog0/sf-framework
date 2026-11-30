@@ -13,6 +13,7 @@ from pathlib import Path
 from sf_framework.agents.trajectory import AgentTrajectory, ModelCall
 from sf_framework.config import AgentConfig
 from sf_framework.core import AgentResult, EpisodeCancelled, ToolSession
+from sf_framework.learning_session import LearningSession, call_tool
 
 
 class ChatAgent:
@@ -26,8 +27,14 @@ class ChatAgent:
         if not key:
             raise ValueError(f"Set {self.config.api_key_env} for this endpoint")
         deadline = time.monotonic() + self.config.timeout_seconds
+        instructions = session.instructions
+        if isinstance(session, LearningSession) and session.available_skills:
+            catalog = {
+                name: skill["description"] for name, skill in session.available_skills.items()
+            }
+            instructions += "\n\nAvailable Wiki Skills\n" + json.dumps(catalog, ensure_ascii=False)
         messages = [
-            {"role": "system", "content": session.instructions},
+            {"role": "system", "content": instructions},
             {
                 "role": "user",
                 "content": session.prompt or "Complete the current task using the task tools.",
@@ -126,7 +133,7 @@ class ChatAgent:
                         else:
                             trajectory.start_tool(call.id, call.function.name, args)
                             try:
-                                payload = session.call(call.function.name, args)
+                                payload = call_tool(session, call.id, call.function.name, args)
                             except EpisodeCancelled:
                                 result.status = "interrupted"
                                 return result

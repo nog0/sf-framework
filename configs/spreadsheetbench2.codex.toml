@@ -7,7 +7,8 @@ split = "official"
 kind = "spreadsheetbench2"
 
 [execution.options]
-command_timeout_seconds = 90
+command_timeout_seconds = 60
+max_consecutive_execution_timeouts = 3
 
 [evaluation]
 kind = "spreadsheetbench2"
@@ -17,7 +18,7 @@ kind = "codex"
 auth = "chatgpt"
 model = "gpt-6-luna"
 reasoning_effort = "medium"
-timeout_seconds = 900
+timeout_seconds = 1200
 max_model_calls = 80
 max_tool_calls = 100
 

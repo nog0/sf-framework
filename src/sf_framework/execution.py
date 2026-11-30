@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import mmap
 import os
 import shutil
 import subprocess
@@ -29,6 +30,15 @@ WORKSPACE_TOOLS = [
         },
     }
 ]
+COMMAND_TIMEOUT_ERROR = "Workspace command deadline exceeded"
+COMMAND_OUTPUT_LIMIT = 65536
+
+# Report the child's status independently so an explicit exit 124 or 137 is
+# distinguishable from the container timeout supervisor's own exit status.
+_REPORT_COMMAND_STATUS = r"""
+/bin/sh -c "$1"
+printf '%s%03d\n' "$2" "$?" >&2
+"""
 
 
 class StepExecution:
@@ -75,9 +85,11 @@ def resolve_docker_image(image: str) -> tuple[str, str]:
 
 
 class WorkspaceExecution:
-    def __init__(self, config: ExecutionConfig):
+    def __init__(self, config: ExecutionConfig, *, session_type: type[WorkspaceSession] | None = None):
         options = config.options
-        if unknown := set(options) - {"image", "command_timeout_seconds"}:
+        if unknown := set(options) - {
+            "image", "command_timeout_seconds", "max_consecutive_execution_timeouts",
+        }:
             raise ValueError(f"Unknown workspace execution options: {sorted(unknown)}")
         self.image = options.get("image", "ubuntu:24.04")
         self.command_timeout = options.get("command_timeout_seconds", 30)
@@ -87,7 +99,14 @@ class WorkspaceExecution:
             or self.command_timeout <= 0
         ):
             raise ValueError("execution.options.command_timeout_seconds must be positive")
+        self.max_consecutive_execution_timeouts = options.get("max_consecutive_execution_timeouts", 1)
+        if (
+            type(self.max_consecutive_execution_timeouts) is not int
+            or self.max_consecutive_execution_timeouts < 1
+        ):
+            raise ValueError("execution.options.max_consecutive_execution_timeouts must be a positive integer")
         self.docker, self.image_id = resolve_docker_image(self.image)
+        self.session_type = session_type or WorkspaceSession
 
     def metadata(self) -> dict:
         return {"image": self.image, "image_id": self.image_id, "network": "none"}
@@ -112,8 +131,9 @@ class WorkspaceExecution:
         workspace.mkdir()
         mounts = self.stage_inputs(suite, task_id, workspace)
         name = f"sf-workspace-{uuid.uuid4().hex}"
-        session = WorkspaceSession(
-            task_id, workspace, prompt, self.docker, name, self.command_timeout, stop_event, label
+        session = self.session_type(
+            task_id, workspace, prompt, self.docker, name, self.command_timeout, stop_event, label,
+            max_consecutive_execution_timeouts=self.max_consecutive_execution_timeouts,
         )
         command = [
             self.docker,
@@ -180,6 +200,9 @@ class WorkspaceToolSession:
         if self.stop_event.is_set():
             raise EpisodeCancelled("Evaluation interrupted by the coordinator")
         self.tool_calls += 1
+        return self._call(name, arguments)
+
+    def _call(self, name: str, arguments: Any) -> dict:
         if (
             name != "sf_exec"
             or not isinstance(arguments, dict)
@@ -191,7 +214,7 @@ class WorkspaceToolSession:
             return {"error": 'Use sf_exec({"command": "shell command"}).'}
         payload = self.execute_command(arguments["command"])
         if payload["exit_code"]:
-            payload["error"] = f"Command exited with status {payload['exit_code']}"
+            payload.setdefault("error", f"Command exited with status {payload['exit_code']}")
         return payload
 
     def execution_result(self, agent: AgentResult) -> dict:
@@ -220,16 +243,32 @@ class WorkspaceSession(WorkspaceToolSession):
         command_timeout: float,
         stop_event: threading.Event,
         label: str,
+        *,
+        max_consecutive_execution_timeouts: int = 1,
     ):
         super().__init__(task_id, prompt, stop_event, label)
         self.workspace = workspace
         self.docker = docker
         self.container = container
         self.command_timeout = command_timeout
+        self.max_consecutive_execution_timeouts = max_consecutive_execution_timeouts
+        self.consecutive_execution_timeouts = 0
 
     def execute_command(self, command: str) -> dict:
-        cmd = [self.docker, "exec", self.container, "/bin/sh", "-c", command]
-        deadline = time.monotonic() + self.command_timeout
+        cmd = [self.docker, "exec", self.container]
+        command_deadline = deadline = time.monotonic() + self.command_timeout
+        status_marker = None
+        if self.max_consecutive_execution_timeouts > 1:
+            status_marker = f"sf-exit-{uuid.uuid4().hex}:"
+            cmd.extend([
+                "timeout", "--signal=KILL", f"{self.command_timeout}s",
+                "/bin/sh", "-c", _REPORT_COMMAND_STATUS, "sf_exec", command, status_marker,
+            ])
+            # Let the in-container supervisor stop the command and its children
+            # before the host-side deadline handles a stuck Docker connection.
+            deadline += 5
+        else:
+            cmd.extend(["/bin/sh", "-c", command])
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             with subprocess.Popen(
                 cmd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr
@@ -240,7 +279,7 @@ class WorkspaceSession(WorkspaceToolSession):
                             raise EpisodeCancelled("Evaluation interrupted by the coordinator")
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
-                            raise TimeoutError("Workspace command deadline exceeded")
+                            raise TimeoutError(COMMAND_TIMEOUT_ERROR)
                         try:
                             proc.wait(timeout=min(remaining, 0.2))
                         except subprocess.TimeoutExpired:
@@ -248,13 +287,37 @@ class WorkspaceSession(WorkspaceToolSession):
                 finally:
                     if proc.poll() is None:
                         proc.kill()
-            payload = {"exit_code": proc.returncode}
-            for key, stream in [("stdout", stdout), ("stderr", stderr)]:
-                stream.seek(0)
-                value = stream.read(65537)
-                payload[key] = value[:65536].decode("utf-8", errors="replace")
-                if len(value) > 65536:
-                    payload[key] += "\n[output truncated]"
+            exit_code = proc.returncode
+            timed_out = (
+                status_marker is not None
+                and exit_code in (124, 137)
+                and time.monotonic() >= command_deadline
+            )
+            stdout.seek(0)
+            stderr.seek(0)
+            if status_marker is not None and exit_code == 0:
+                exit_code, stderr_output = _read_command_status(stderr, status_marker.encode("ascii"))
+            else:
+                stderr_output = stderr.read(COMMAND_OUTPUT_LIMIT + 1)
+            payload = {
+                "exit_code": exit_code,
+                "stdout": _decode_command_output(stdout.read(COMMAND_OUTPUT_LIMIT + 1)),
+                "stderr": _decode_command_output(stderr_output),
+            }
+            if timed_out:
+                self.consecutive_execution_timeouts += 1
+                if self.consecutive_execution_timeouts >= self.max_consecutive_execution_timeouts:
+                    raise TimeoutError(
+                        f"{COMMAND_TIMEOUT_ERROR} ({self.consecutive_execution_timeouts} consecutive timeouts)"
+                    )
+                payload.update(
+                    error=f"Command exceeded {self.command_timeout}s. Try a shorter command.",
+                    timed_out=True,
+                    consecutive_timeouts=self.consecutive_execution_timeouts,
+                    max_consecutive_execution_timeouts=self.max_consecutive_execution_timeouts,
+                )
+            else:
+                self.consecutive_execution_timeouts = 0
         return payload
 
     def close(self) -> None:
@@ -263,3 +326,25 @@ class WorkspaceSession(WorkspaceToolSession):
         )
         if result.returncode and "No such container" not in result.stderr:
             raise RuntimeError(f"Could not stop workspace container: {result.stderr.strip()}")
+
+
+def _read_command_status(stderr, marker: bytes) -> tuple[int, bytes]:
+    if stderr.seek(0, os.SEEK_END):
+        # A background child can append stderr after the main shell writes its status.
+        with mmap.mmap(stderr.fileno(), 0, access=mmap.ACCESS_READ) as output:
+            offset = output.rfind(marker)
+            start = offset + len(marker)
+            status = output[start:start + 4]
+            if offset >= 0 and len(status) == 4 and status[:3].isdigit() and status[3:] == b"\n":
+                limit = COMMAND_OUTPUT_LIMIT + 1
+                before = output[:min(offset, limit)]
+                tail = start + 4
+                return int(status[:3]), before + output[tail:tail + limit - len(before)]
+    raise RuntimeError("Workspace command did not report its exit status")
+
+
+def _decode_command_output(value: bytes) -> str:
+    output = value[:COMMAND_OUTPUT_LIMIT].decode("utf-8", errors="replace")
+    if len(value) > COMMAND_OUTPUT_LIMIT:
+        output += "\n[output truncated]"
+    return output

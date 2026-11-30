@@ -32,7 +32,8 @@ def test_invalid_actions_consume_budget_and_no_reset_or_reward_tool(tmp_path):
     }
     assert json.loads(session.prompt) == initial
     assert session.tool_calls == session.steps == 0
-    assert session.call("sf_observe", {}) == {**initial, "done": False}
+    assert [tool["name"] for tool in session.tools] == ["sf_step"]
+    assert "error" in session.call("sf_observe", {})
     assert "error" in session.call("reset", {})
     assert "error" in session.call("sf_step", {"action": 3})
     assert session.steps == 0

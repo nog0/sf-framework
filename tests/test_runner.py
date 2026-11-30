@@ -124,6 +124,7 @@ def test_live_evaluator_scores_before_session_cleanup(tmp_path, monkeypatch, ver
         None,
         tmp_path,
         runner.threading.Event(),
+        progress=runner.RunProgress("test", 1, 1, {}),
     )
     assert calls == ["solve", "grade", "close"]
     assert result["evaluation"]["status"] == ("error" if verifier_error else "completed")

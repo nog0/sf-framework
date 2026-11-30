@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -27,6 +27,10 @@ from sf_framework.core import (
     sha256_file,
     write_json,
 )
+from sf_framework.experience import run_attempts
+from sf_framework.knowledge import Knowledge, KnowledgeStore
+from sf_framework.learning_session import LearningSession
+from sf_framework.progress import RunProgress
 from sf_framework.registry import agent, evaluator, execution_backend, task_suite
 
 
@@ -64,10 +68,9 @@ def summarize(results: list[dict], planned: int, score_range=(0, 1)) -> dict:
 
 
 def _identity(manifest: dict) -> dict:
-    """Worker count is a scheduling choice, not an episode's evaluation condition."""
     identity = copy.deepcopy(manifest)
     identity.pop("fingerprint", None)
-    identity.get("config", {}).get("run", {}).pop("workers", None)
+    identity["config"]["run"].pop("workers", None)
     return identity
 
 
@@ -80,11 +83,24 @@ def _append_event(path: Path, event: dict) -> None:
         stream.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
-def run(config: Config, *, resume=False, retry_errors=False) -> dict:
+def run(
+    config: Config,
+    *,
+    resume=False,
+    retry_errors=False,
+    executor_schema: str | None = None,
+    validation_knowledge: Knowledge | None = None,
+) -> dict:
     # Advisory process lock prevents two evaluations from writing the same run.
     import fcntl
 
+    if config.run.root is not None:
+        config = copy.deepcopy(config)
+        config.resolve_run_paths()
     config.validate()
+    if config.run.root is not None:
+        for name in ("train", "test", "knowledge"):
+            (Path(config.run.root) / name).mkdir(parents=True, exist_ok=True)
     output = Path(config.run.output)
     output.mkdir(parents=True, exist_ok=True)
     with (output / ".run.lock").open("w") as lock:
@@ -93,7 +109,11 @@ def run(config: Config, *, resume=False, retry_errors=False) -> dict:
         except BlockingIOError as exc:
             raise ValueError(f"Another evaluation is using {output}") from exc
         try:
-            return _run(config, resume=resume, retry_errors=retry_errors)
+            with closing(KnowledgeStore(config.learning, executor_schema=executor_schema)) as store:
+                return _run(
+                    config, store, resume=resume, retry_errors=retry_errors,
+                    validation_knowledge=validation_knowledge,
+                )
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -109,23 +129,39 @@ def _execute_episode(
     max_steps: int | None,
     output: Path,
     stop_event: threading.Event,
+    learning: tuple | None = None,
+    *,
+    progress: RunProgress,
+    training: tuple[Path, str] | None = None,
 ) -> dict | None:
     if stop_event.is_set():
         return None
-    episode = output / "episodes" / f"{index:05d}"
-    episode.mkdir(parents=True, exist_ok=True)
-    attempt_number = 1
-    while (episode / f"attempt_{attempt_number:03d}").exists():
-        attempt_number += 1
-    attempt = episode / f"attempt_{attempt_number:03d}"
+    item_id = None
+    episode = None
+    if training is not None:
+        artifact_root, run_fingerprint = training
+        item_id = uuid.uuid4().hex
+        attempt = artifact_root / "raw" / item_id
+        attempt.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        artifact_root = output
+        episode = output / "episodes" / f"{index:05d}"
+        episode.mkdir(parents=True, exist_ok=True)
+        attempt_number = 1
+        while (episode / f"attempt_{attempt_number:03d}").exists():
+            attempt_number += 1
+        attempt = episode / f"attempt_{attempt_number:03d}"
     attempt.mkdir()
     worker = threading.current_thread().name
-    print(f"[{index + 1}/{planned} {worker}] {task_id}", flush=True)
+    activity = progress.start_task(worker, index, task_id)
     started, started_at = time.monotonic(), _now()
     session = None
     outcome = AgentResult("error")
     assessment = {"kind": evaluation.kind, "status": "skipped"}
     score, success = 0.0, False
+    learning_session = None
+    if learning is not None:
+        config, store, knowledge, scope = learning
 
     def close_session():
         try:
@@ -145,7 +181,13 @@ def _execute_episode(
                 f"{index + 1}/{planned} {worker}",
             )
             cleanup.callback(close_session)
-            outcome = driver.run(session, attempt)
+            if learning is not None:
+                learning_session = LearningSession(
+                    session, config, store, knowledge, attempt, scope
+                )
+            activity.set_phase("Running agent")
+            with activity.observe_tools():
+                outcome = driver.run(learning_session or session, attempt)
         except (KeyboardInterrupt, EpisodeCancelled):
             stop_event.set()
             outcome = AgentResult("interrupted")
@@ -160,6 +202,7 @@ def _execute_episode(
             and outcome.status != "interrupted"
             and not (session.workspace is not None and "cleanup_error" in outcome.details)
         ):
+            activity.set_phase("Scoring")
             try:
                 grader = evaluator(copy.deepcopy(evaluation))
                 grade = grader.evaluate(
@@ -196,26 +239,41 @@ def _execute_episode(
             "error": outcome.message,
         }
     result.update(success=success, score=score, evaluation=assessment)
+    if learning is not None:
+        if learning_session is not None:
+            result["tool_calls"] = learning_session.tool_calls
+            result["learning_tool_calls"] = learning_session.extra_calls
+        result["attempt_id"] = item_id or uuid.uuid4().hex
+        result["learning"] = {"wiki_revision": knowledge.id, "scope": scope}
+        index_metadata = store.retrieval_metadata(knowledge)
+        if index_metadata is not None:
+            result["learning"]["retrieval"] = index_metadata
     result.update(
         episode_index=index,
         worker=worker,
         started_at=started_at,
         finished_at=_now(),
         elapsed_seconds=time.monotonic() - started,
-        attempt_directory=str(attempt.relative_to(output)),
+        attempt_directory=attempt.relative_to(artifact_root).as_posix(),
     )
+    if training is not None:
+        result["run_fingerprint"] = run_fingerprint
     # A task owns its result and trajectory files. Only the coordinator writes summaries.
     write_json(attempt / "result.json", result)
-    write_json(episode / "result.json", result)
-    print(
-        f"  [{index + 1}/{planned} {worker}] success={result['success']} "
-        f"score={result['score']:.3f} steps={result['steps']} status={outcome.status}",
-        flush=True,
-    )
+    if episode is not None:
+        write_json(episode / "result.json", result)
+    activity.finish(result)
     return result
 
 
-def _run(config: Config, *, resume=False, retry_errors=False) -> dict:
+def _run(
+    config: Config,
+    store: KnowledgeStore,
+    *,
+    resume=False,
+    retry_errors=False,
+    validation_knowledge: Knowledge | None = None,
+) -> dict:
     started, started_at = time.monotonic(), _now()
     output = Path(config.run.output)
     if any(p.name != ".run.lock" for p in output.iterdir()) and not resume:
@@ -272,27 +330,69 @@ def _run(config: Config, *, resume=False, retry_errors=False) -> dict:
         ),
         "protocol": "fresh agent and execution session per episode; independent task evaluator",
     }
+    saved = output / "manifest.json"
+    learning = config.learning
+    initial_revision = None
+    current_wiki_revision = None
+    scope = {
+        "task_kind": config.task.kind,
+        "execution_kind": config.execution.kind,
+    }
+    if learning.mode == "evolve":
+        reserved = set(learning.validation_task_ids)
+        if reserved - set(available) or reserved.intersection(selected):
+            raise ValueError(
+                "Learning validation IDs must exist and be outside the acquisition tasks"
+            )
+        store.initialize()
+        current_wiki_revision = store.load().id
+    if learning.mode != "off":
+        prior_manifest = json.loads(saved.read_text()) if saved.is_file() else {}
+        if validation_knowledge is not None:
+            initial_revision = validation_knowledge.id
+        else:
+            initial_revision = (
+                prior_manifest.get("learning", {}).get("initial_wiki_revision")
+                or current_wiki_revision
+                or store.load().id
+            )
+        manifest["learning"] = {
+            "initial_wiki_revision": initial_revision,
+            "scope": scope,
+            "schema_hashes": store.schema_hashes(),
+        }
+        if learning.mode == "evolve":
+            manifest["learning"]["raw_directory"] = os.path.relpath(
+                store.root / "raw", output.resolve()
+            )
     if config.agent.kind == "codex":
         manifest["codex_version"] = subprocess.check_output(
             [config.agent.codex_binary, "--version"], text=True
         ).strip()
     manifest["fingerprint"] = fingerprint(_identity(manifest))
     score_range = manifest["evaluation"].get("score_range")
-    saved = output / "manifest.json"
     if saved.exists():
         if _identity(json.loads(saved.read_text())) != _identity(manifest):
             raise ValueError(
-                "Resume rejected: config, tasks, environment, dependencies or framework changed"
+                "Resume rejected: config, tasks, environment, dependencies, framework "
+                "or learning schemas changed"
             )
     else:
         write_json(saved, manifest)
 
     results: dict[int, dict] = {}
     jobs = []
+    training = (store.root, manifest["fingerprint"]) if learning.mode == "evolve" else None
+    prior_training = {}
+    if training is not None and resume:
+        prior_training = {row["episode_index"]: row for row in run_attempts(output, manifest)}
     for index, task_id in enumerate(selected):
-        path = output / "episodes" / f"{index:05d}" / "result.json"
-        if path.exists():
-            prior = json.loads(path.read_text())
+        if training is not None:
+            prior = prior_training.get(index)
+        else:
+            path = output / "episodes" / f"{index:05d}" / "result.json"
+            prior = json.loads(path.read_text()) if path.exists() else None
+        if prior is not None:
             if prior.get("task_id") != task_id:
                 raise ValueError(f"Saved task id differs from manifest at episode {index}")
             if hasattr(coordinator_driver, "restore_result"):
@@ -310,11 +410,20 @@ def _run(config: Config, *, resume=False, retry_errors=False) -> dict:
         jobs.append((index, task_id))
     reused = len(results)
     stop_event = threading.Event()
-    if jobs and config.run.workers > 1 and hasattr(coordinator_driver, "prepare"):
+    scheduling = {"workers": config.run.workers}
+    parallelism, parallelism_label = config.run.workers, "Workers"
+    if learning.mode == "evolve":
+        scheduling["mini_batch_size"] = learning.mini_batch_size
+        parallelism, parallelism_label = learning.mini_batch_size, "Mini-batch size"
+    progress = RunProgress(
+        f"{output.parent.name}/{output.name}", len(selected), parallelism, results,
+        parallelism_label=parallelism_label, started=started,
+    )
+    if jobs and parallelism > 1 and hasattr(coordinator_driver, "prepare"):
         coordinator_driver.prepare(output)
 
     def driver_factory():
-        if config.run.workers == 1:
+        if parallelism == 1:
             return coordinator_driver
         if hasattr(coordinator_driver, "for_worker"):
             return coordinator_driver.for_worker()
@@ -328,7 +437,7 @@ def _run(config: Config, *, resume=False, retry_errors=False) -> dict:
             "id": invocation_id,
             "started_at": started_at,
             "pid": os.getpid(),
-            "workers": config.run.workers,
+            **scheduling,
             "pending": len(jobs),
             "reused": reused,
         },
@@ -337,61 +446,64 @@ def _run(config: Config, *, resume=False, retry_errors=False) -> dict:
     def save_summary():
         report = summarize([results[i] for i in sorted(results)], len(selected), score_range)
         report["execution"] = {
-            "workers": config.run.workers,
+            **scheduling,
             "elapsed_seconds_this_invocation": time.monotonic() - started,
             "new_results": len(results) - reused,
             "reused_results": reused,
             "interrupted": stop_event.is_set(),
         }
+        if initial_revision is not None:
+            report["learning"] = {"mode": learning.mode, "initial_wiki_revision": initial_revision}
+            if learning.mode == "evolve":
+                batches = list(output.glob("learning/batches/*/published.json"))
+                report["learning"].update(
+                    published_batches=len(batches),
+                    complete=len(batches)
+                    == (len(selected) + learning.batch_size - 1) // learning.batch_size,
+                    final_wiki_revision=current_wiki_revision,
+                )
         write_json(output / "summary.json", report)
         return report
 
     def collect(row):
         if row is not None:
             results[row["episode_index"]] = row
+            progress.record_result(row)
             save_summary()
 
-    print(f"Workers: {config.run.workers}; pending: {len(jobs)}; reused: {reused}", flush=True)
-    interrupted = False
-    try:
-        if config.run.workers == 1:
-            for index, task_id in jobs:
-                collect(
-                    _execute_episode(
-                        suite,
-                        executor,
-                        config.evaluation,
-                        driver_factory,
-                        index,
-                        task_id,
-                        len(selected),
-                        max_steps,
-                        output,
-                        stop_event,
-                    )
-                )
+    def execute_batch(batch_jobs, knowledge: Knowledge | None):
+        session_context = None if knowledge is None else (learning, store, knowledge, scope)
+
+        def execute(index, task_id):
+            return _execute_episode(
+                suite,
+                executor,
+                config.evaluation,
+                driver_factory,
+                index,
+                task_id,
+                len(selected),
+                max_steps,
+                output,
+                stop_event,
+                session_context,
+                progress=progress,
+                training=training,
+            )
+
+        if parallelism == 1:
+            for index, task_id in batch_jobs:
+                collect(execute(index, task_id))
                 if stop_event.is_set():
                     raise KeyboardInterrupt
-        elif jobs:
+        elif batch_jobs:
             pool = ThreadPoolExecutor(
-                max_workers=config.run.workers, thread_name_prefix="sf-worker"
+                max_workers=parallelism, thread_name_prefix="sf-worker"
             )
             futures = {}
             try:
-                for index, task_id in jobs:
-                    future = pool.submit(
-                        _execute_episode,
-                        suite,
-                        executor,
-                        config.evaluation,
-                        driver_factory,
-                        index,
-                        task_id,
-                        len(selected),
-                        max_steps,
-                        output,
-                        stop_event,
-                    )
+                for index, task_id in batch_jobs:
+                    future = pool.submit(execute, index, task_id)
                     futures[future] = index
                 for future in as_completed(futures):
                     collect(future.result())
@@ -408,23 +520,111 @@ def _run(config: Config, *, resume=False, retry_errors=False) -> dict:
                 raise
             finally:
                 pool.shutdown(wait=True, cancel_futures=True)
+
+    display = ExitStack()
+    interrupted = False
+    try:
+        display.enter_context(progress)
+        if learning.mode == "evolve":
+            from sf_framework.evolution import evolve, ingest_group
+
+            def restore_inputs(path):
+                rows = json.loads(path.read_text())
+                for row in rows:
+                    results[row["episode_index"]] = row
+                    progress.record_result(row)
+                return rows
+
+            pending = dict(jobs)
+            revision = initial_revision
+            for start in range(0, len(selected), learning.batch_size):
+                end = min(start + learning.batch_size, len(selected))
+                directory = output / "learning" / "batches" / f"{start:05d}"
+                published = directory / "published.json"
+                inputs = directory / "inputs.json"
+                batch_base = revision
+                if published.is_file():
+                    record = json.loads(published.read_text())
+                    if record["base_revision"] != batch_base:
+                        raise ValueError("Saved learning batches have inconsistent Wiki revisions")
+                    revision = record["wiki_revision"]
+                    restore_inputs(inputs)
+                    continue
+                ingestions = []
+                for group_start in range(start, end, learning.mini_batch_size):
+                    group = directory / "ingestion" / f"{group_start:05d}"
+                    group_inputs = group / "inputs.json"
+                    indices = range(group_start, min(group_start + learning.mini_batch_size, end))
+                    if group_inputs.is_file():
+                        # Subsequent groups depend on these exact attempts and their edits.
+                        rows = restore_inputs(group_inputs)
+                    else:
+                        group_jobs = [(i, pending[i]) for i in indices if i in pending]
+                        if group_jobs:
+                            progress.set_phase("Preparing experience index")
+                            knowledge = store.load(revision)
+                            store.prepare_index(knowledge)
+                            progress.set_phase("Acquisition")
+                            execute_batch(group_jobs, knowledge)
+                        rows = [results[i] for i in indices]
+                        write_json(group_inputs, rows)
+                    if any(row["learning"]["wiki_revision"] != revision for row in rows):
+                        raise ValueError("Training group attempts used different Wiki revisions")
+                    progress.set_phase("Ingesting execution group")
+                    decision = ingest_group(
+                        config, store, revision, output, manifest, rows, group, stop_event,
+                    )
+                    ingestions.append(decision)
+                    revision = decision["wiki_revision"]
+                    current_wiki_revision = revision
+                rows = [results[i] for i in range(start, end)]
+                write_json(inputs, rows)
+                progress.set_phase("Dreaming and validation" if learning.skills else "Dreaming")
+                revision = evolve(
+                    config,
+                    store,
+                    revision,
+                    output,
+                    manifest,
+                    rows,
+                    directory,
+                    stop_event,
+                    ingestions=ingestions,
+                )
+                write_json(published, {"base_revision": batch_base, "wiki_revision": revision})
+                current_wiki_revision = revision
+            progress.set_phase("")
+        elif jobs:
+            knowledge = validation_knowledge
+            if knowledge is None and initial_revision is not None:
+                knowledge = store.load(initial_revision)
+            if knowledge is not None:
+                progress.set_phase("Preparing experience index")
+                store.prepare_index(knowledge)
+                progress.set_phase("")
+            execute_batch(jobs, knowledge)
     except KeyboardInterrupt:
         interrupted = True
     finally:
-        summary = save_summary()
-        _append_event(
-            output / "invocations.jsonl",
-            {
-                "event": "end",
-                "id": invocation_id,
-                "finished_at": _now(),
-                "workers": config.run.workers,
-                "elapsed_seconds": time.monotonic() - started,
-                "interrupted": interrupted,
-                "new_results": len(results) - reused,
-                "reused": reused,
-            },
-        )
+        try:
+            if learning.mode == "evolve":
+                current_wiki_revision = store.load().id
+            summary = save_summary()
+            _append_event(
+                output / "invocations.jsonl",
+                {
+                    "event": "end",
+                    "id": invocation_id,
+                    "finished_at": _now(),
+                    **scheduling,
+                    "elapsed_seconds": time.monotonic() - started,
+                    "interrupted": interrupted,
+                    "new_results": len(results) - reused,
+                    "reused": reused,
+                },
+            )
+        finally:
+            display.close()
     if interrupted:
         raise KeyboardInterrupt
     return summary

@@ -7,7 +7,7 @@ name = "sf-framework"
 version = "0.1.0"
 description = "Extensible task and agent evaluation foundation for self-evolving agents"
 requires-python = ">=3.10"
-dependencies = ["tomli>=2; python_version<'3.11'"]
+dependencies = ["PyYAML>=6,<7", "rich>=14.1,<16", "tomli>=2; python_version<'3.11'"]
 
 [project.optional-dependencies]
 api = ["openai>=1.60,<3"]
@@ -22,6 +22,9 @@ sf = "sf_framework.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+sf_framework = ["schemas/*/AGENTS.md", "_vendor/spreadsheetbench2/*"]
 
 [tool.ruff]
 line-length = 100

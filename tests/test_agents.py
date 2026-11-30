@@ -9,17 +9,22 @@ from test_core import CounterEnv
 from sf_framework.agents.codex import CodexAgent, command_for
 from sf_framework.agents.codex_trace import read_codex_trace
 from sf_framework.agents.trajectory import AgentTrajectory, resolve_tool_result
-from sf_framework.config import AgentConfig
+from sf_framework.config import AgentConfig, LearningConfig
 from sf_framework.core import EpisodeSession
+from sf_framework.execution import WorkspaceToolSession
+from sf_framework.knowledge import Knowledge, KnowledgeStore, skill_markdown
+from sf_framework.learning_session import LearningSession
 
 
-def fake_codex(tmp_path, *, observe_first=True):
+def fake_codex(tmp_path, *, experience=False, skill=False):
     script = tmp_path / "fake-codex"
     script.write_text(
         f"#!{sys.executable}\n"
-        + f"OBSERVE_FIRST = {observe_first!r}\n"
+        + f"EXPERIENCE = {experience!r}\n"
+        + f"SKILL = {skill!r}\n"
         + r"""
 import json, sys
+from pathlib import Path
 if '--version' in sys.argv:
     print('fake-codex-for-protocol-tests'); raise SystemExit
 def send(d):
@@ -27,24 +32,55 @@ def send(d):
 def call(n, tool, args):
     send({'id': 'tool-'+str(n), 'method': 'item/tool/call',
           'params': {'threadId':'t', 'turnId':'u', 'callId':str(n), 'tool':tool, 'arguments':args}})
+catalog = {}
 for line in sys.stdin:
     d=json.loads(line); m=d.get('method'); rid=d.get('id')
     if m=='initialize': send({'id':rid,'result':{}})
     elif m=='account/read': send({'id':rid,'result':{'account':{'type':'chatgpt'}}})
+    elif m=='skills/extraRoots/set':
+        assert SKILL
+        root, = map(Path, d['params']['extraRoots'])
+        assert root == Path.cwd() / '.agents' / 'skills'
+        catalog = {path.parent.name: path.read_text() for path in root.glob('*/SKILL.md')}
+        assert list(catalog) == ['finish-counter']
+        assert catalog['finish-counter'].startswith('---\nname: finish-counter\n')
+        assert 'Read this exact published procedure.' in catalog['finish-counter']
+        send({'id':rid,'result':{}})
     elif m=='thread/start':
         assert d['params']['environments']==[]
-        assert len(d['params']['dynamicTools'])==2
-        developer_instructions = d['params'].get('developerInstructions')
+        tools = {tool['name'] for tool in d['params']['dynamicTools']}
+        expected = {'sf_step'}
+        if EXPERIENCE:
+            expected.update(('sf_experience_search', 'sf_experience_read'))
+        if SKILL:
+            expected.add('sf_skill_read')
+            assert catalog
+        assert tools == expected
+        developer_instructions = d['params'].get('developerInstructions') or ''
+        assert 'sf_skill_search' not in developer_instructions
+        assert 'finish-counter' not in developer_instructions
         send({'id':rid,'result':{'thread':{'id':'t'}, 'model':'native-test', 'modelProvider':'test'}})
     elif m=='turn/start':
         assert 'Continue until done is true.' in developer_instructions
+        assert 'from the latest sf_step result to choose the next action' in developer_instructions
+        assert 'sf_observe' not in developer_instructions
         assert json.loads(d['params']['input'][0]['text']) == {
             'observation': 'A public room', 'available_actions': ['finish', 'wait']}
         send({'id':rid,'result':{'turn':{'id':'u'}}})
-        call(1, 'sf_observe', {}) if OBSERVE_FIRST else call(1, 'sf_step', {'action':'finish'})
-    elif rid=='tool-1' and OBSERVE_FIRST:
-        assert json.loads(d['result']['contentItems'][0]['text']) == {
-            'observation': 'A public room', 'available_actions': ['finish', 'wait'], 'done': False}
+        if EXPERIENCE:
+            assert developer_instructions.startswith('Learning workflow')
+            call(1, 'sf_experience_search', {'query':'Finish the task'})
+        elif SKILL:
+            call(1, 'sf_skill_read', {'skill_id': next(iter(catalog))})
+        else:
+            call(1, 'sf_step', {'action':'finish'})
+    elif rid=='tool-1' and (EXPERIENCE or SKILL):
+        data = json.loads(d['result']['contentItems'][0]['text'])
+        if EXPERIENCE:
+            assert data['entries'] == []
+        else:
+            assert data['path'] == 'wiki/skills/finish-counter/SKILL.md'
+            assert 'Read this exact published procedure.' in data['content']
         call(2,'sf_step',{'action':'finish'})
     elif rid in ('tool-1', 'tool-2'):
         assert json.loads(d['result']['contentItems'][0]['text']) == {'observation':'Done', 'done': True}
@@ -59,18 +95,43 @@ for line in sys.stdin:
     return str(script)
 
 
-@pytest.mark.parametrize("observe_first", [False, True])
-def test_native_agent_process_tool_round_trip(tmp_path, monkeypatch, observe_first):
+@pytest.mark.parametrize("experience,skill", [(False, False), (True, False), (False, True)])
+def test_native_agent_process_tool_round_trip(tmp_path, monkeypatch, experience, skill):
     home = tmp_path / "codex-home"
     home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(home))
     config = AgentConfig(
-        codex_binary=fake_codex(tmp_path, observe_first=observe_first),
+        codex_binary=fake_codex(tmp_path, experience=experience, skill=skill),
         auth="chatgpt",
         timeout_seconds=10,
     )
     output = tmp_path / "episode"
     session = EpisodeSession(CounterEnv(), "one", 2, output)
+    if experience or skill:
+        learning = LearningConfig(mode="frozen", experience=experience, skills=skill)
+        knowledge = Knowledge()
+        scope = {"task_kind": "counter", "execution_kind": "step"}
+        if skill:
+            published = {
+                **scope, "id": "finish-counter", "description": "Finish a ready counter.",
+                "version": 1, "status": "active", "required_tools": ["sf_step"],
+                "experience_versions": {}, "applies_when": "The counter is ready.",
+                "inputs": "A ready counter.", "steps": ["Send finish."],
+                "verification": "Check completion.", "fallback": "Inspect the counter.",
+            }
+            knowledge.skills = {
+                "finish-counter": published,
+                "retired": {**published, "status": "retired"},
+                "elsewhere": {**published, "task_kind": "other"},
+                "needs-file-tools": {**published, "required_tools": ["sf_exec"]},
+            }
+            content = skill_markdown(published).replace('name: "finish-counter"\n', "")
+            knowledge.pages["skills/finish-counter/SKILL.md"] = (
+                content + "\nRead this exact published procedure.\n"
+            )
+        session = LearningSession(
+            session, learning, KnowledgeStore(learning), knowledge, output, scope
+        )
     result = CodexAgent(config).run(session, output)
     assert session.success and result.model == "native-test"
     assert result.status == "completed" and result.usage["total"]["totalTokens"] == 12
@@ -78,7 +139,7 @@ def test_native_agent_process_tool_round_trip(tmp_path, monkeypatch, observe_fir
     assert compact["messages"] is None
     assert compact["final_response"] == "Finished."
     assert compact["calls"] == []
-    ids = ["1", "2"] if observe_first else ["1"]
+    ids = ["1", "2"] if experience or skill else ["1"]
     assert [row["tool_call_id"] for row in compact["tool_results"]] == ids
     assert compact["tool_results"][-1] == {
         "tool_call_id": ids[-1],
@@ -92,9 +153,119 @@ def test_native_agent_process_tool_round_trip(tmp_path, monkeypatch, observe_fir
     assert [tool["tool_call_id"] for tool in tools] == ids
     assert all(tool["kind"] == "execute" for tool in tools)
     assert all(tool["reasoning_since_previous_tool"] is None for tool in tools)
+    assert "content" not in tools[-1]
+    assert json.loads(tools[-1]["tool_result_preview"]) == session.public_state()
     assert tools[-1]["result_ref"] == {"source": "tool_results", "tool_call_id": ids[-1]}
     assert resolve_tool_result(tools[-1], compact) == session.public_state()
+    if experience or skill:
+        event = json.loads((output / "learning_events.jsonl").read_text())
+        assert event["tool"] == ("sf_experience_search" if experience else "sf_skill_read")
+        assert event["tool_call_id"] == tools[0]["tool_call_id"]
+        assert event["result"] == resolve_tool_result(tools[0], compact)
     assert not (output / "trajectory.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    ("actions", "max_steps", "max_model_calls", "max_tool_calls", "reason", "executed"),
+    [
+        (["wait", "wait", "finish"], 4, 5, 5, "terminal", ["wait", "wait", "finish"]),
+        (["wait", "wait"], 2, 5, 5, "step_limit", ["wait", "wait"]),
+        ([None, None], 4, 2, 5, "model_call_limit", []),
+        (["wait"], 4, 5, 1, "tool_call_limit", ["wait"]),
+        (["failed"], 4, 5, 5, "failed", []),
+        ([None], None, 5, 5, "agent_finished", []),
+    ],
+)
+def test_native_continues_unfinished_step_episodes(
+    tmp_path, monkeypatch, actions, max_steps, max_model_calls, max_tool_calls, reason, executed
+):
+    script = tmp_path / "continuing-codex"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        + f"ACTIONS = {actions!r}\nMAX_STEPS = {max_steps!r}\n"
+        + """
+import json
+import sys
+
+if '--version' in sys.argv:
+    print('fake-codex-for-continuation-tests')
+    raise SystemExit
+
+def send(message):
+    print(json.dumps(message), flush=True)
+
+def complete(status):
+    send({'method': 'turn/completed', 'params': {'turn': {'id': turn, 'status': status}}})
+
+turns = 0
+state = None
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get('method')
+    request_id = request.get('id')
+    if method == 'initialize':
+        send({'id': request_id, 'result': {}})
+    elif method == 'thread/start':
+        assert turns == 0
+        send({'id': request_id, 'result': {
+            'thread': {'id': 'original-thread'}, 'model': 'fake', 'modelProvider': 'test',
+        }})
+    elif method == 'turn/start':
+        params = request['params']
+        assert params['threadId'] == 'original-thread'
+        assert params['effort'] == 'medium'
+        text = params['input'][0]['text']
+        if turns:
+            assert f'{MAX_STEPS - sum(x == "wait" for x in ACTIONS[:turns])} environment steps' in text
+            assert json.loads(text.split('\\n\\n', 1)[1]) == (
+                state or {'observation': 'A public room', 'available_actions': ['finish', 'wait'],
+                          'done': False}
+            )
+        action = ACTIONS[turns]
+        turns += 1
+        turn = f'turn-{turns}'
+        if action not in (None, 'failed'):
+            # The tool request can arrive while the client is waiting for the start response.
+            send({'id': f'action-{turns}', 'method': 'item/tool/call', 'params': {
+                'turnId': turn, 'tool': 'sf_step', 'arguments': {'action': action},
+            }})
+        send({'id': request_id, 'result': {'turn': {'id': turn}}})
+        if action in (None, 'failed'):
+            complete('failed' if action == 'failed' else 'completed')
+    elif method == 'turn/interrupt':
+        assert request['params']['turnId'] == turn
+        send({'id': request_id, 'result': {}})
+        complete('interrupted')
+    elif request_id and request_id.startswith('action-'):
+        state = json.loads(request['result']['contentItems'][0]['text'])
+        if not state['done']:
+            complete('completed')
+"""
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
+    config = AgentConfig(
+        codex_binary=str(script),
+        reasoning_effort="medium",
+        max_model_calls=max_model_calls,
+        max_tool_calls=max_tool_calls,
+        timeout_seconds=10,
+    )
+    environment = CounterEnv()
+    if max_steps is None:
+        session = WorkspaceToolSession("one", "Workspace task", threading.Event(), "one")
+    else:
+        session = EpisodeSession(environment, "one", max_steps, tmp_path)
+        if reason == "terminal":
+            learning = LearningConfig(mode="frozen", experience=False, skills=False)
+            session = LearningSession(
+                session, learning, KnowledgeStore(learning), Knowledge(), tmp_path, {}
+            )
+    result = CodexAgent(config).run(session, tmp_path)
+    assert session.execution_result(result)["stopped_reason"] == reason
+    assert environment.executed == executed
+    rows = (tmp_path / "acp_trajectory.jsonl").read_text().splitlines()
+    assert sum(json.loads(line)["type"] == "user_message" for line in rows) == len(actions)
 
 
 @pytest.mark.parametrize("reasoning_in_response", [True, False])
@@ -225,6 +396,7 @@ def test_native_trace_links_nested_calls_and_uses_encrypted_reasoning_evidence(
 def test_result_references_for_tools_in_one_exec(
     tmp_path, runtime_values, printed_values, content_indices
 ):
+    # Historical trajectories can still contain sf_observe calls.
     trajectory = AgentTrajectory()
     origins = {}
     for i, value in enumerate(runtime_values):
@@ -261,8 +433,26 @@ def test_result_references_for_tools_in_one_exec(
         )
         assert resolve_tool_result(row, compact) == {"value": value}
     assert rows[-1]["result_ref"] is None
+    assert rows[-1]["tool_result_preview"] is None
     assert resolve_tool_result(rows[-1], compact) is None
     assert resolve_tool_result({"tool_call_id": "old-run"}, compact) is None
+
+
+def test_long_tool_result_preview_keeps_both_ends_and_full_reference(tmp_path):
+    trajectory = AgentTrajectory()
+    payload = {"output": "开始" + "甲" * 650 + "省略的中段" + "乙" * 650 + "结尾"}
+    text = json.dumps(payload, ensure_ascii=False)
+    trajectory.start_tool("call-1", "sf_exec", {})
+    trajectory.record_tool_result("call-1", text)
+    trajectory.finish_tool("call-1", "completed")
+    messages = [{"role": "tool", "tool_call_id": "call-1", "content": text}]
+    trajectory.save(tmp_path, [], messages, None)
+
+    event = json.loads((tmp_path / "acp_trajectory.jsonl").read_text())
+    llm = json.loads((tmp_path / "llm_trajectory.jsonl").read_text())
+    assert event["tool_result_preview"] == text[:599] + "…" + text[-600:]
+    assert event["result_ref"]["source"] == "messages"
+    assert resolve_tool_result(event, llm) == payload
 
 
 def test_api_key_is_never_put_in_process_arguments(tmp_path, monkeypatch):

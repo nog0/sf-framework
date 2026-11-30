@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import uuid
@@ -14,10 +15,51 @@ from tempfile import TemporaryDirectory
 
 from sf_framework.config import EvaluationConfig, ExecutionConfig, TaskConfig
 from sf_framework.core import EvaluationInput, Grade, fingerprint, sha256_file
-from sf_framework.execution import WorkspaceExecution, resolve_docker_image
+from sf_framework.execution import (
+    WORKSPACE_TOOLS,
+    WorkspaceExecution,
+    WorkspaceSession,
+    resolve_docker_image,
+)
 
 IMAGE = "sf-spreadsheetbench2:a7bdc2d"
 CATEGORIES = ("Debugging", "Financial_Model", "Template")
+VIEW_XLSX = Path(__file__).resolve().parents[1] / "_vendor" / "spreadsheetbench2" / "view_xlsx"
+VIEW_XLSX_CONTAINER = "/sf-view-xlsx"
+VIEW_XLSX_PROPERTIES = {
+    "file_path": {"type": "string", "description": "Path to an .xlsx or .xlsm workbook."},
+    "mode": {
+        "type": "string",
+        "enum": ["list", "content"],
+        "description": "List visible sheets or read sheet content. Content is the default.",
+    },
+    "sheet": {"type": "string", "description": "Sheet to read. Defaults to the first visible sheet."},
+    "start_row": {"type": "integer", "minimum": 1, "description": "First row to show, inclusive."},
+    "end_row": {"type": "integer", "minimum": 1, "description": "Last row to show, inclusive."},
+}
+SPREADSHEET_TOOLS = [
+    *WORKSPACE_TOOLS,
+    {
+        "name": "view_xlsx",
+        "description": "Inspect an Excel workbook. List its visible sheets, or read cell values and formulas in one sheet.",
+        "inputSchema": {
+            "type": "object",
+            "properties": VIEW_XLSX_PROPERTIES,
+            "required": ["file_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "submit",
+        "description": "Finish the task and submit the workbook saved at the requested output path.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+]
 
 # Invoke the official UNO batch function directly so inputs and goldens can be
 # recalculated too. Its directory CLI only selects files ending in output.xlsx.
@@ -146,14 +188,7 @@ class SpreadsheetBench2Suite:
         return self.cases[task_id].input_file
 
     def instruction(self, task_id: str) -> str:
-        case = self.cases[task_id]
-        return (
-            f"{case.row['instruction']}\n\n"
-            f"Input workbook: /workspace/input/{case.input_file.name}\n"
-            f"Output workbook: /workspace/{case.output_name}\n"
-            "Preserve the existing workbook structure and formatting. "
-            "Change only the cells required by the task."
-        )
+        return self.cases[task_id].row["instruction"]
 
     def metadata(self) -> dict:
         workbooks = {
@@ -220,11 +255,73 @@ def _run_workbook_job(docker: str, image_id: str, directory: Path, upstream: Pat
         raise RuntimeError(f"SpreadsheetBench 2 workbook job failed: {diagnostic}")
 
 
+class SpreadsheetBench2Session(WorkspaceSession):
+    tools = SPREADSHEET_TOOLS
+    finished_status = "agent_stopped"
+    instructions = (
+        "Use view_xlsx to inspect the workbook. List its visible sheets, then read relevant sheets "
+        "and row ranges. Use sf_exec to run shell commands and make the requested edits. "
+        "Preserve the workbook structure and formatting. Change only the cells required by the task. "
+        "Save the workbook at the requested output path, verify it, and call submit to finish."
+    )
+
+    def _call(self, name: str, arguments: object) -> dict:
+        if self.done:
+            return {"error": "The workbook has already been submitted."}
+        if name == "submit":
+            if arguments != {}:
+                return {"error": "Pass an empty object to submit."}
+            self.done = True
+            return {"submitted": True, "done": True}
+        if name != "view_xlsx":
+            return super()._call(name, arguments)
+        if not isinstance(arguments, dict) or arguments.keys() - VIEW_XLSX_PROPERTIES.keys():
+            return {"error": "Provide view_xlsx arguments as an object with the supported fields."}
+        path = arguments.get("file_path")
+        mode = arguments.get("mode", "content")
+        sheet = arguments.get("sheet")
+        if not isinstance(path, str) or not path.strip():
+            return {"error": "Provide a workbook path in file_path."}
+        if mode not in ("list", "content"):
+            return {"error": "Set mode to list or content."}
+        if "sheet" in arguments and (not isinstance(sheet, str) or not sheet.strip()):
+            return {"error": "Provide a nonempty sheet name."}
+        command = ["python", VIEW_XLSX_CONTAINER, f"--mode={mode}"]
+        if sheet is not None:
+            command.append(f"--sheet={sheet}")
+        for field in ("start_row", "end_row"):
+            if field in arguments:
+                value = arguments[field]
+                if type(value) is not int or value < 1:
+                    return {"error": f"Provide a positive integer in {field}."}
+                command.append(f"--{field}={value}")
+        if "end_row" in arguments and arguments["end_row"] < arguments.get("start_row", 1):
+            return {"error": "end_row must be greater than or equal to start_row."}
+        return super()._call("sf_exec", {"command": shlex.join([*command, "--", path])})
+
+
 class SpreadsheetBench2Execution(WorkspaceExecution):
     def __init__(self, config: ExecutionConfig):
-        super().__init__(ExecutionConfig(config.kind, {"image": IMAGE, **config.options}))
+        super().__init__(
+            ExecutionConfig(config.kind, {"image": IMAGE, **config.options}),
+            session_type=SpreadsheetBench2Session,
+        )
+
+    def metadata(self) -> dict:
+        return {**super().metadata(), "view_xlsx_sha256": sha256_file(VIEW_XLSX)}
+
+    def start(self, suite, task_id, output, max_steps, stop_event, label) -> WorkspaceSession:
+        session = super().start(suite, task_id, output, max_steps, stop_event, label)
+        case = suite.cases[task_id]
+        session.instructions += (
+            f"\n\nInput workbook: /workspace/input/{case.input_file.name}\n"
+            f"Output workbook: /workspace/{case.output_name}"
+        )
+        return session
 
     def stage_inputs(self, suite, task_id, workspace: Path) -> list[str]:
+        if not isinstance(suite, SpreadsheetBench2Suite):
+            raise ValueError("SpreadsheetBench 2 execution requires its task suite")
         input_dir = workspace / "input"
         input_dir.mkdir()
         source = suite.inputs(task_id)
@@ -234,7 +331,10 @@ class SpreadsheetBench2Execution(WorkspaceExecution):
             self.docker, self.image_id, input_dir, suite.evaluation_dir, _PREPARE_INPUT
         )
         staged.rename(input_dir / source.name)
-        return ["--mount", f"type=bind,source={input_dir},target=/workspace/input,readonly"]
+        return [
+            "--mount", f"type=bind,source={input_dir},target=/workspace/input,readonly",
+            "--mount", f"type=bind,source={VIEW_XLSX},target={VIEW_XLSX_CONTAINER},readonly",
+        ]
 
 
 class SpreadsheetBench2Evaluator:

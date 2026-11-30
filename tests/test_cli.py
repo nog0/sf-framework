@@ -40,15 +40,16 @@ def test_chat_override_records_api_auth_even_from_account_config(tmp_path, monke
     assert captured["config"].agent.model == "non-gpt"
 
 
-def test_workers_cli_overrides_toml(tmp_path, monkeypatch):
+def test_scheduling_cli_overrides_toml(tmp_path, monkeypatch):
     path = tmp_path / "config.toml"
-    path.write_text("[run]\nworkers=2\n")
+    path.write_text("[run]\nworkers=2\n[learning]\nmini_batch_size=1\n")
     captured = {}
 
     def fake_run(config, **kwargs):
         captured["workers"] = config.run.workers
+        captured["mini_batch_size"] = config.learning.mini_batch_size
         return {"agent_statuses": {}, "results": []}
 
     monkeypatch.setattr(runner, "run", fake_run)
-    assert cli.main(["run", "--config", str(path), "--workers", "4"]) == 0
-    assert captured["workers"] == 4
+    assert cli.main(["run", "--config", str(path), "--workers", "4", "--mini-batch-size", "3"]) == 0
+    assert captured == {"workers": 4, "mini_batch_size": 3}

@@ -10,13 +10,13 @@ games_subdir = "json_2.1.1"
 kind = "codex"
 auth = "chatgpt"
 model = "gpt-6-luna"
-reasoning_effort = "medium"
+reasoning_effort = "high"
 # Override with sf run --model ID; omit model to follow the Codex user default.
 timeout_seconds = 1800
 max_tool_calls = 300
 
 [run]
 workers = 1
-output = "../runs/alfworld-codex-luna-medium"
+output = "../runs/alfworld-codex-luna-high"
 episodes = 1
 max_steps = 50

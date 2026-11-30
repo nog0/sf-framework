@@ -7,12 +7,18 @@ from test_core import CounterEnv
 
 from sf_framework.agents.openai_chat import ChatAgent
 from sf_framework.agents.trajectory import resolve_tool_result
-from sf_framework.config import AgentConfig
+from sf_framework.config import AgentConfig, LearningConfig
 from sf_framework.core import EpisodeSession
+from sf_framework.knowledge import Knowledge, KnowledgeStore
+from sf_framework.learning_session import LearningSession
 
 
-@pytest.mark.parametrize("observe_first", [False, True])
-def test_arbitrary_model_tool_call_loop_against_http_endpoint(tmp_path, monkeypatch, observe_first):
+@pytest.mark.parametrize("experience", [False, True])
+def test_arbitrary_model_tool_call_loop_against_http_endpoint(
+    tmp_path,
+    monkeypatch,
+    experience,
+):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -21,13 +27,25 @@ def test_arbitrary_model_tool_call_loop_against_http_endpoint(tmp_path, monkeypa
             requests.append(request)
             assert self.path == "/v1/chat/completions"
             assert self.headers["Authorization"] == "Bearer local-test-only"
-            assert "Continue until done is true." in request["messages"][0]["content"]
+            instructions = request["messages"][0]["content"]
+            assert "Continue until done is true." in instructions
+            assert "from the latest sf_step result to choose the next action" in instructions
+            assert "sf_observe" not in instructions
             assert json.loads(request["messages"][1]["content"]) == {
                 "observation": "A public room",
                 "available_actions": ["finish", "wait"],
             }
-            tool = "sf_observe" if observe_first and len(requests) == 1 else "sf_step"
-            args = {} if tool == "sf_observe" else {"action": "finish"}
+            expected = {"sf_step"}
+            if experience:
+                assert instructions.startswith("Learning workflow")
+                expected.update(("sf_experience_search", "sf_experience_read"))
+            assert {tool["function"]["name"] for tool in request["tools"]} == expected
+            if experience and len(requests) == 1:
+                tool = "sf_experience_search"
+                args = {"query": "Finish the task"}
+            else:
+                tool = "sf_step"
+                args = {"action": "finish"}
             response = {
                 "id": "chat-test",
                 "object": "chat.completion",
@@ -73,23 +91,28 @@ def test_arbitrary_model_tool_call_loop_against_http_endpoint(tmp_path, monkeypa
         base_url=f"http://127.0.0.1:{server.server_port}/v1",
     )
     session = EpisodeSession(CounterEnv(), "test", 3, tmp_path)
+    if experience:
+        learning = LearningConfig(mode="frozen", skills=False)
+        session = LearningSession(
+            session, learning, KnowledgeStore(learning), Knowledge(), tmp_path, {}
+        )
     try:
         result = ChatAgent(cfg).run(session, tmp_path)
     finally:
         server.shutdown()
         server.server_close()
         thread.join()
-    count = 2 if observe_first else 1
+    count = 2 if experience else 1
     assert session.success and result.model_calls == count
     assert result.usage["total_tokens"] == 13 * count
     assert all(r["model"] == "non-gpt-test-model" for r in requests)
-    if observe_first:
+    if experience:
         assert requests[1]["messages"][-1]["role"] == "tool"
-        assert json.loads(requests[1]["messages"][-1]["content"]) == {
-            "observation": "A public room",
-            "available_actions": ["finish", "wait"],
-            "done": False,
-        }
+        first_result = json.loads(requests[1]["messages"][-1]["content"])
+        assert first_result == {"wiki_revision": Knowledge().id, "entries": []}
+        event = json.loads((tmp_path / "learning_events.jsonl").read_text())
+        assert event["tool"] == "sf_experience_search" and event["tool_call_id"] == "call-1"
+        assert event["result"] == first_result
     compact = (tmp_path / "llm_trajectory.jsonl").read_text()
     assert "local-test-only" not in compact
     llm = json.loads(compact)
@@ -114,14 +137,14 @@ def test_arbitrary_model_tool_call_loop_against_http_endpoint(tmp_path, monkeypa
         json.loads(line) for line in (tmp_path / "acp_trajectory.jsonl").read_text().splitlines()
     ]
     tools = [row for row in acp if row["type"] == "tool_call"]
-    if observe_first:
-        observe = tools[0]
-        assert observe["result_ref"] == {
+    if experience:
+        search = tools[0]
+        assert search["result_ref"] == {
             "source": "messages",
             "message_index": len(requests[-1]["messages"]) - 1,
             "content_index": None,
         }
-        assert resolve_tool_result(observe, llm) == json.loads(
+        assert resolve_tool_result(search, llm) == json.loads(
             requests[-1]["messages"][-1]["content"]
         )
     step = tools[-1]

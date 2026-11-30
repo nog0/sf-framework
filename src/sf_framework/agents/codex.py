@@ -25,9 +25,12 @@ from sf_framework.core import (
     TOOLS,
     AgentResult,
     EpisodeCancelled,
+    EpisodeSession,
     ToolSession,
     sha256_file,
 )
+from sf_framework.learning_session import LearningSession, call_tool
+from sf_framework.wiki_edit import page_data
 
 
 class RpcClient:
@@ -98,7 +101,8 @@ class RpcClient:
                 if "error" in message:
                     raise RuntimeError(f"Codex {method}: {message['error']}")
                 return message.get("result", {})
-            if "id" in message and "method" in message:
+            starting_tool = method == "turn/start" and message.get("method") == "item/tool/call"
+            if "id" in message and "method" in message and not starting_tool:
                 self.send(
                     {
                         "id": message["id"],
@@ -301,6 +305,8 @@ class CodexAgent:
             },
         )
         trajectory = AgentTrajectory()
+        base_session = session.session if isinstance(session, LearningSession) else session
+        step_session = base_session if isinstance(base_session, EpisodeSession) else None
         thread_id = final_response = None
         with tempfile.TemporaryDirectory(prefix="sf-agent-") as scratch:
             workspace = Path(scratch) / "workspace"
@@ -330,6 +336,21 @@ class CodexAgent:
                         raise RuntimeError(
                             "ChatGPT login required. Run sf auth login --method chatgpt"
                         )
+                if isinstance(session, LearningSession) and session.available_skills:
+                    skill_root = workspace / ".agents" / "skills"
+                    for name, skill in session.available_skills.items():
+                        _, body = page_data(session.skill_content(name), "skill")
+                        folder = skill_root / name
+                        folder.mkdir(parents=True)
+                        description = json.dumps(skill["description"], ensure_ascii=False)
+                        (folder / "SKILL.md").write_text(
+                            f"---\nname: {name}\ndescription: {description}\n---\n{body}",
+                            encoding="utf-8",
+                        )
+                    # Without a turn environment, register the root explicitly for native discovery.
+                    client.request(
+                        "skills/extraRoots/set", {"extraRoots": [str(skill_root)]}, deadline
+                    )
                 params = {
                     "cwd": str(workspace),
                     "ephemeral": True,
@@ -354,17 +375,22 @@ class CodexAgent:
                     thread_id=thread_id,
                     reasoning_effort=self.config.reasoning_effort or started.get("reasoningEffort"),
                 )
-                prompt = session.prompt or "Complete the current task using the task tools."
-                turn_params = {
-                    "threadId": thread_id,
-                    "input": [{"type": "text", "text": prompt}],
-                }
-                if self.config.reasoning_effort:
-                    turn_params["effort"] = self.config.reasoning_effort
-                trajectory.message("user", prompt)
-                turn = client.request("turn/start", turn_params, deadline)["turn"]
+                def start_turn(prompt: str) -> str:
+                    turn_params = {
+                        "threadId": thread_id,
+                        "input": [{"type": "text", "text": prompt}],
+                    }
+                    if self.config.reasoning_effort:
+                        turn_params["effort"] = self.config.reasoning_effort
+                    trajectory.message("user", prompt)
+                    return client.request("turn/start", turn_params, deadline)["turn"]["id"]
+
+                turn_id = start_turn(
+                    session.prompt or "Complete the current task using the task tools."
+                )
                 interrupt_sent = False
                 result.model_calls = 0
+                model_calls_at_turn_start = 0
                 last_usage = None
                 while True:
                     message = (
@@ -383,15 +409,12 @@ class CodexAgent:
                             result.status = "tool_call_limit"
                         else:
                             try:
-                                payload = session.call(params["tool"], params.get("arguments"))
+                                payload = call_tool(
+                                    session, call_id, params["tool"], params.get("arguments")
+                                )
                             except Exception:
                                 trajectory.finish_tool(call_id, "failed")
                                 raise
-                            if params["tool"] == "sf_step":
-                                print(
-                                    f"  [{session.label}] step {session.steps}/{session.max_steps}: {params.get('arguments')}",
-                                    flush=True,
-                                )
                         tool_success = "error" not in payload
                         content = json.dumps(payload, ensure_ascii=False)
                         trajectory.record_tool_result(call_id, content)
@@ -413,7 +436,7 @@ class CodexAgent:
                                 {
                                     "id": client.sequence,
                                     "method": "turn/interrupt",
-                                    "params": {"threadId": thread_id, "turnId": turn["id"]},
+                                    "params": {"threadId": thread_id, "turnId": turn_id},
                                 }
                             )
                             interrupt_sent = True
@@ -434,7 +457,7 @@ class CodexAgent:
                                 {
                                     "id": client.sequence,
                                     "method": "turn/interrupt",
-                                    "params": {"threadId": thread_id, "turnId": turn["id"]},
+                                    "params": {"threadId": thread_id, "turnId": turn_id},
                                 }
                             )
                             interrupt_sent = True
@@ -450,6 +473,8 @@ class CodexAgent:
                             trajectory.finish_tool(item["id"], item["status"])
                     elif method == "turn/completed":
                         ended = params["turn"]
+                        if ended["id"] != turn_id:
+                            continue
                         if not interrupt_sent:
                             result.status = (
                                 session.finished_status
@@ -458,7 +483,35 @@ class CodexAgent:
                             )
                         if ended.get("error"):
                             result.details["error"] = ended["error"]
-                        break
+                        if (
+                            interrupt_sent
+                            or ended["status"] != "completed"
+                            or ended.get("error")
+                            or step_session is None
+                            or session.done
+                        ):
+                            break
+                        # Charge at least one model call even if Codex omitted a usage update.
+                        result.model_calls = max(result.model_calls, model_calls_at_turn_start + 1)
+                        if result.model_calls >= self.config.max_model_calls:
+                            result.status = "model_call_limit"
+                            break
+                        if session.tool_calls >= self.config.max_tool_calls:
+                            result.status = "tool_call_limit"
+                            break
+                        step_session.raise_if_cancelled()
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Codex episode deadline exceeded")
+                        remaining_steps = step_session.max_steps - step_session.steps
+                        state = json.dumps(step_session.public_state(), ensure_ascii=False)
+                        final_response = None
+                        result.message = ""
+                        model_calls_at_turn_start = result.model_calls
+                        turn_id = start_turn(
+                            "Continue the same task from the current environment state. "
+                            f"You have {remaining_steps} environment steps left. "
+                            f"Choose and execute the next action with sf_step.\n\n{state}"
+                        )
                     elif "id" in message and method:
                         # No user questions, approvals, outside tools, or token refresh owned by the host.
                         client.send(
