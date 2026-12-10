@@ -85,6 +85,8 @@ def resolve_docker_image(image: str) -> tuple[str, str]:
 
 
 class WorkspaceExecution:
+    memory_limit = "512m"
+
     def __init__(self, config: ExecutionConfig, *, session_type: type[WorkspaceSession] | None = None):
         options = config.options
         if unknown := set(options) - {
@@ -109,7 +111,12 @@ class WorkspaceExecution:
         self.session_type = session_type or WorkspaceSession
 
     def metadata(self) -> dict:
-        return {"image": self.image, "image_id": self.image_id, "network": "none"}
+        return {
+            "image": self.image,
+            "image_id": self.image_id,
+            "network": "none",
+            "memory_limit": self.memory_limit,
+        }
 
     def max_steps(self, suite, requested: int | None) -> None:
         if not hasattr(suite, "instruction") or not hasattr(suite, "inputs"):
@@ -150,7 +157,7 @@ class WorkspaceExecution:
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--pids-limit=128",
-            "--memory=512m",
+            f"--memory={self.memory_limit}",
             "--cpus=1",
             "--user",
             f"{os.getuid()}:{os.getgid()}",
@@ -223,7 +230,10 @@ class WorkspaceToolSession:
             "steps": None,
             "max_steps": None,
             "terminated": agent.status == "completed",
-            "truncated": agent.status in {"timeout", "model_call_limit", "tool_call_limit"},
+            "truncated": agent.status in {
+                "timeout", "model_call_limit", "tool_call_limit", "execution_tool_call_limit",
+                "continuation_limit",
+            },
             "stopped_reason": "agent_finished" if agent.status == "completed" else agent.status,
             "agent_status": agent.status,
             "tool_calls": self.tool_calls,
@@ -233,6 +243,8 @@ class WorkspaceToolSession:
 
 
 class WorkspaceSession(WorkspaceToolSession):
+    archive_input_directory = Path(".")
+
     def __init__(
         self,
         task_id: str,

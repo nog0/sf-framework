@@ -79,6 +79,8 @@ class ALFWorldSuite:
 
 
 class ALFWorldEnvironment:
+    show_remaining_steps_in_prompt = False
+
     def __init__(self, suite: ALFWorldSuite):
         self.suite, self.env = suite, None
 

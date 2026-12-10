@@ -163,7 +163,7 @@ def test_parallel_native_codex_processes_and_default_model_resolution(tmp_path, 
     monkeypatch.setattr(runner, "task_suite", lambda _: FourTaskSuite())
     config = fixture_config(tmp_path)
     config.agent.kind = "codex"
-    config.agent.codex_binary = fake_codex(tmp_path)
+    config.agent.codex_acp_binary = fake_codex(tmp_path)
     config.agent.auth = "chatgpt"
     config.agent.timeout_seconds = 10
     result = runner.run(config)

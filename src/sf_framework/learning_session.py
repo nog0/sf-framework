@@ -3,16 +3,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from sf_framework.config import LearningConfig
-from sf_framework.core import EpisodeCancelled
+from sf_framework.config import AgentConfig, LearningConfig
+from sf_framework.core import EpisodeCancelled, ToolSession
 from sf_framework.knowledge import (
     ENTRY_ID,
-    SCOPE_FIELDS,
     Knowledge,
     KnowledgeStore,
-    evidence_id,
-    evidence_markdown,
-    matches_scope,
     skill_markdown,
     wiki_entry,
     wiki_page,
@@ -53,14 +49,12 @@ EXPERIENCE_TOOLS = [
     ),
     tool(
         "sf_experience_read",
-        "Read the current experience page as Markdown. Enable include_evidence to also read "
-        "its linked evidence and counterexample pages when evidence access is enabled.",
+        "Read the current experience page as Markdown.",
         {
             "entry_id": {
                 **STRING,
                 "description": "The id field of a match returned by sf_experience_search.",
             },
-            "include_evidence": {"type": "boolean"},
         },
         ["entry_id"],
     ),
@@ -79,6 +73,34 @@ def call_tool(session, call_id: str, name: str, arguments) -> dict:
     return session.call(name, arguments)
 
 
+class ToolCallBudget:
+    """Count benchmark calls separately from the executor's added learning tools."""
+
+    def __init__(self, session: ToolSession, config: AgentConfig):
+        self.session = session
+        learning = session if isinstance(session, LearningSession) else None
+        self.execution = learning.session if learning is not None else session
+        self.learning_tools = learning.extra_names if learning is not None else set()
+        self.execution_limit = config.max_tool_calls
+        self.total_limit = (
+            config.max_total_tool_calls
+            if config.max_total_tool_calls is not None
+            else self.execution_limit
+        )
+
+    def stop_reason(self, tool: str | None = None) -> str | None:
+        if self.session.tool_calls >= self.total_limit:
+            return "tool_call_limit"
+        if tool not in self.learning_tools and self.execution.tool_calls >= self.execution_limit:
+            return "execution_tool_call_limit"
+        return None
+
+    def stop_reason_after_call(self) -> str | None:
+        if getattr(self.execution, "stop_on_tool_limit", False):
+            return self.stop_reason()
+        return None
+
+
 class LearningSession:
     def __init__(
         self,
@@ -87,17 +109,15 @@ class LearningSession:
         store: KnowledgeStore,
         knowledge: Knowledge,
         attempt: Path,
-        scope: dict,
     ):
         self.session = session
         self.config = config
         self.store = store
         self.knowledge = knowledge
         self.attempt = attempt
-        self.scope = scope
         self.extra_calls = 0
         self.sequence = 0
-        self.scope_tools = {item["name"] for item in session.tools}
+        self.execution_tools = {item["name"] for item in session.tools}
         additions = []
         if config.working_memory:
             self.memory = {"goal": "", "subgoal": ""}
@@ -106,7 +126,8 @@ class LearningSession:
             additions.extend(EXPERIENCE_TOOLS)
         self.available_skills = {
             key: skill for key, skill in knowledge.skills.items()
-            if config.skills and ENTRY_ID.fullmatch(key) and self._compatible(skill)
+            if config.skills and ENTRY_ID.fullmatch(key)
+            and set(skill["required_tools"]).issubset(self.execution_tools)
         }
         if self.available_skills:
             additions.append(SKILL_READ_TOOL)
@@ -149,11 +170,10 @@ class LearningSession:
         with (self.attempt / "learning_events.jsonl").open("a", encoding="utf-8") as log:
             log.write(json.dumps({"sequence": self.sequence, **entry}, ensure_ascii=False) + "\n")
 
-    def _compatible(self, item: dict) -> bool:
+    def _is_experience_available(self, entry: dict) -> bool:
         return (
-            item.get("status", "active") == "active"
-            and matches_scope(item, self.scope)
-            and set(item["required_tools"]).issubset(self.scope_tools)
+            entry.get("status", "active") == "active"
+            and set(entry["required_tools"]).issubset(self.execution_tools)
         )
 
     def _knowledge_tool(self, name: str, args: dict) -> dict:
@@ -199,7 +219,9 @@ class LearningSession:
         query = args.get("query")
         if not isinstance(query, str) or not query.strip():
             return {"error": "Provide a non-empty query"}
-        eligible = {key for key, entry in self.knowledge.entries.items() if self._compatible(entry)}
+        eligible = {
+            key for key, entry in self.knowledge.entries.items() if self._is_experience_available(entry)
+        }
         try:
             entry_ids = self.store.search(
                 self.knowledge, query[:800], eligible, stop_event=self.stop_event
@@ -217,34 +239,19 @@ class LearningSession:
         }
         summary.update(
             path=f"wiki/{wiki_page(entry['id'])}",
-            scope=entry.get("scope", "source"),
             strategy=entry["recommendation"],
         )
-        summary.update({key: entry[key] for key in ("updated", "success", "keywords") if key in entry})
+        summary.update({key: entry[key] for key in ("updated", "keywords") if key in entry})
         return summary
 
     def _read_experience(self, args: dict) -> dict:
+        if args.keys() - {"entry_id"}:
+            return {"error": "sf_experience_read accepts only entry_id"}
         entry_id = args.get("entry_id")
         entry = self.knowledge.entries.get(entry_id) if isinstance(entry_id, str) else None
-        if entry is None or not self._compatible(entry):
+        if entry is None or not self._is_experience_available(entry):
             return {"error": "Experience is unavailable for this task"}
         path = wiki_page(entry_id)
         result = self._experience_summary(entry)
-        result.update({key: entry.get(key) for key in SCOPE_FIELDS})
         result["content"] = self.knowledge.pages.get(path) or wiki_entry(entry)
-        if args.get("include_evidence") is True and self.config.evidence:
-            result.update(
-                evidence=self._evidence_pages(entry["evidence"]),
-                counterexamples=self._evidence_pages(entry.get("counterexamples", [])),
-            )
         return {"wiki_revision": self.knowledge.id, "entry": result}
-
-    def _evidence_pages(self, refs: list[dict]) -> list[dict]:
-        pages = []
-        for ref in refs[-3:]:
-            path = f"evidences/{evidence_id(ref)}.md"
-            pages.append({
-                "path": f"wiki/{path}",
-                "content": self.knowledge.pages.get(path) or evidence_markdown(ref),
-            })
-        return pages

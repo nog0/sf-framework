@@ -4,95 +4,197 @@ import threading
 import time
 
 import pytest
+import zstandard
 from test_core import CounterEnv
 
 from sf_framework.agents.codex import CodexAgent, command_for
-from sf_framework.agents.codex_trace import read_codex_trace
+from sf_framework.agents.codex_trace import FRAME, CodexTrace
 from sf_framework.agents.trajectory import AgentTrajectory, resolve_tool_result
 from sf_framework.config import AgentConfig, LearningConfig
 from sf_framework.core import EpisodeSession
+from sf_framework.evolution import MaintenanceSession
 from sf_framework.execution import WorkspaceToolSession
 from sf_framework.knowledge import Knowledge, KnowledgeStore, skill_markdown
 from sf_framework.learning_session import LearningSession
+from sf_framework.tasks.alfworld import ALFWorldEnvironment
+from sf_framework.tasks.spreadsheetbench2 import SpreadsheetBench2Session
+
+# Minimal ACP peer used by the driver tests. Callbacks use IDs distinct from
+# the client request so the tests exercise bidirectional RPC during a prompt.
+ACP_PEER = r"""
+import json, os, sys
+
+def send(message):
+    print(json.dumps({'jsonrpc': '2.0', **message}), flush=True)
+
+def reply(rid, result):
+    send({'id': rid, 'result': result})
+
+def initialize(rid):
+    reply(rid, {'protocolVersion': 1, 'agentInfo': {'version': '2.12.1'},
+                'agentCapabilities': {'mcpCapabilities': {'acp': True}}})
+
+def new_session(rid, model):
+    settings = json.loads(os.environ['CODEX_CONFIG'])
+    reply(rid, {'sessionId': 'test-session', 'configOptions': [
+        {'id': 'model', 'currentValue': settings.get('model', model)},
+        {'id': 'mode', 'currentValue': os.environ['INITIAL_AGENT_MODE']},
+        {'id': 'reasoning_effort', 'currentValue': settings.get('model_reasoning_effort')},
+    ]})
+
+def mcp(rid, method, **kwargs):
+    send({'id': f'mcp-{rid}', 'method': 'mcp/message',
+          'params': {'serverId': 'sf', 'requestId': rid, 'method': method, 'params': kwargs}})
+
+def tool(rid, name, **kwargs):
+    mcp(rid, 'tools/call', name=name, arguments=kwargs)
+
+def payload(response):
+    result = response['result']['result']
+    assert result['resultType'] == 'complete'
+    assert result['structuredContent'] == json.loads(result['content'][0]['text'])
+    return result['structuredContent']
+"""
 
 
 def fake_codex(tmp_path, *, experience=False, skill=False):
-    script = tmp_path / "fake-codex"
+    script = tmp_path / "fake-codex-acp"
     script.write_text(
-        f"#!{sys.executable}\n"
-        + f"EXPERIENCE = {experience!r}\n"
-        + f"SKILL = {skill!r}\n"
+        f"#!{sys.executable}\nEXPERIENCE = {experience!r}\nSKILL = {skill!r}\n"
+        + ACP_PEER
         + r"""
-import json, sys
 from pathlib import Path
+
 if '--version' in sys.argv:
-    print('fake-codex-for-protocol-tests'); raise SystemExit
-def send(d):
-    print(json.dumps(d), flush=True)
-def call(n, tool, args):
-    send({'id': 'tool-'+str(n), 'method': 'item/tool/call',
-          'params': {'threadId':'t', 'turnId':'u', 'callId':str(n), 'tool':tool, 'arguments':args}})
-catalog = {}
+    print('@agentclientprotocol/codex-acp 2.12.1')
+    raise SystemExit
+
 for line in sys.stdin:
-    d=json.loads(line); m=d.get('method'); rid=d.get('id')
-    if m=='initialize': send({'id':rid,'result':{}})
-    elif m=='account/read': send({'id':rid,'result':{'account':{'type':'chatgpt'}}})
-    elif m=='skills/extraRoots/set':
-        assert SKILL
-        root, = map(Path, d['params']['extraRoots'])
-        assert root == Path.cwd() / '.agents' / 'skills'
-        catalog = {path.parent.name: path.read_text() for path in root.glob('*/SKILL.md')}
-        assert list(catalog) == ['finish-counter']
-        assert catalog['finish-counter'].startswith('---\nname: finish-counter\n')
-        assert 'Read this exact published procedure.' in catalog['finish-counter']
-        send({'id':rid,'result':{}})
-    elif m=='thread/start':
-        assert d['params']['environments']==[]
-        tools = {tool['name'] for tool in d['params']['dynamicTools']}
+    d = json.loads(line)
+    assert d['jsonrpc'] == '2.0'
+    method, rid = d.get('method'), d.get('id')
+    if method == 'initialize':
+        assert d['params']['protocolVersion'] == 1
+        initialize(rid)
+    elif method == 'session/new':
         expected = {'sf_step'}
         if EXPERIENCE:
             expected.update(('sf_experience_search', 'sf_experience_read'))
         if SKILL:
             expected.add('sf_skill_read')
-            assert catalog
-        assert tools == expected
-        developer_instructions = d['params'].get('developerInstructions') or ''
-        assert 'sf_skill_search' not in developer_instructions
-        assert 'finish-counter' not in developer_instructions
-        send({'id':rid,'result':{'thread':{'id':'t'}, 'model':'native-test', 'modelProvider':'test'}})
-    elif m=='turn/start':
-        assert 'Continue until done is true.' in developer_instructions
-        assert 'from the latest sf_step result to choose the next action' in developer_instructions
-        assert 'sf_observe' not in developer_instructions
-        assert json.loads(d['params']['input'][0]['text']) == {
+            root = Path.cwd() / '.agents' / 'skills'
+            catalog = {p.parent.name: p.read_text() for p in root.glob('*/SKILL.md')}
+            assert set(catalog) == {'finish-counter', 'elsewhere'}
+            assert catalog['finish-counter'].startswith('---\nname: finish-counter\n')
+            assert catalog['elsewhere'].startswith('---\nname: elsewhere\n')
+            assert 'Read this exact published procedure.' in catalog['finish-counter']
+        params = d['params']
+        if not params['mcpServers']:
+            new_session(rid, 'native-test')
+            continue
+        assert params['mcpServers'] == [{'type': 'acp', 'name': 'sf', 'serverId': 'sf'}]
+        assert params['systemPrompt']['mode'] == 'append'
+        instructions = params['systemPrompt']['content'][0]['text']
+        assert 'sf_skill_search' not in instructions and 'finish-counter' not in instructions
+        startup = rid
+        mcp('discover', 'server/discover')
+    elif rid == 'mcp-discover':
+        assert d['result']['result']['resultType'] == 'complete'
+        mcp('list', 'tools/list')
+    elif rid == 'mcp-list':
+        assert {t['name'] for t in d['result']['result']['tools']} == expected
+        new_session(startup, 'native-test')
+    elif method == 'session/prompt':
+        assert 'Continue until done is true.' in instructions
+        assert 'from the latest sf_step result to choose the next action' in instructions
+        assert 'sf_observe' not in instructions
+        assert json.loads(d['params']['prompt'][0]['text']) == {
             'observation': 'A public room', 'available_actions': ['finish', 'wait']}
-        send({'id':rid,'result':{'turn':{'id':'u'}}})
+        prompt_id = rid
+        send({'method': 'session/update', 'params': {'sessionId': 'test-session', 'update': {
+            'sessionUpdate': 'tool_call', 'toolCallId': 'registered',
+            'rawInput': {'server': 'sf', 'tool': 'sf_step', 'arguments': {'action': 'finish'}},
+        }}})
+        for tool_id, is_mcp in (('outside', True), ('registered', False), ('registered', True)):
+            send({'id': 'approval', 'method': 'session/request_permission', 'params': {
+                'sessionId': 'test-session', 'toolCall': {'toolCallId': tool_id},
+                '_meta': {'is_mcp_tool_approval': is_mcp},
+                'options': [{'optionId': 'once', 'kind': 'allow_once'}],
+            }})
+            outcome = json.loads(sys.stdin.readline())['result']['outcome']
+            expected = (
+                {'outcome': 'selected', 'optionId': 'once'} if tool_id == 'registered' and is_mcp
+                else {'outcome': 'cancelled'}
+            )
+            assert outcome == expected
         if EXPERIENCE:
-            assert developer_instructions.startswith('Learning workflow')
-            call(1, 'sf_experience_search', {'query':'Finish the task'})
+            assert instructions.startswith('Learning workflow')
+            tool('1', 'sf_experience_search', query='Finish the task')
         elif SKILL:
-            call(1, 'sf_skill_read', {'skill_id': next(iter(catalog))})
+            tool('1', 'sf_skill_read', skill_id='finish-counter')
         else:
-            call(1, 'sf_step', {'action':'finish'})
-    elif rid=='tool-1' and (EXPERIENCE or SKILL):
-        data = json.loads(d['result']['contentItems'][0]['text'])
+            tool('1', 'sf_step', action='finish')
+    elif rid == 'mcp-1' and (EXPERIENCE or SKILL):
+        data = payload(d)
         if EXPERIENCE:
             assert data['entries'] == []
         else:
             assert data['path'] == 'wiki/skills/finish-counter/SKILL.md'
             assert 'Read this exact published procedure.' in data['content']
-        call(2,'sf_step',{'action':'finish'})
-    elif rid in ('tool-1', 'tool-2'):
-        assert json.loads(d['result']['contentItems'][0]['text']) == {'observation':'Done', 'done': True}
-    elif m=='turn/interrupt':
-        send({'id':rid,'result':{}})
-        send({'method':'thread/tokenUsage/updated','params':{'tokenUsage':{'total':{'totalTokens':12}}}})
-        send({'method':'item/completed','params':{'item':{'type':'agentMessage','phase':'final_answer','text':'Finished.'}}})
-        send({'method':'turn/completed','params':{'turn':{'id':'u','status':'completed'}}})
+        tool('2', 'sf_step', action='finish')
+    elif rid in ('mcp-1', 'mcp-2'):
+        assert payload(d) == {'observation': 'Done', 'done': True}
+    elif method == 'session/cancel':
+        assert rid is None
+        assert d['params']['sessionId'] == 'test-session'
+        reply(prompt_id, {'stopReason': 'cancelled', 'usage': {'totalTokens': 12}})
 """
     )
     script.chmod(0o755)
     return str(script)
+
+
+@pytest.mark.parametrize("phase", ["ingest", "lint", "consolidate", "skill"])
+def test_maintenance_codex_starts_in_the_run_knowledge_directory(tmp_path, monkeypatch, phase):
+    knowledge = tmp_path / "run" / "knowledge"
+    knowledge.mkdir(parents=True)
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    script = tmp_path / "maintenance-codex-acp"
+    script.write_text(
+        f"#!{sys.executable}\nKNOWLEDGE = {str(knowledge)!r}\n"
+        + ACP_PEER
+        + r"""
+if '--version' in sys.argv:
+    print('@agentclientprotocol/codex-acp 2.12.1')
+    raise SystemExit
+
+for line in sys.stdin:
+    d = json.loads(line)
+    method, rid = d.get('method'), d.get('id')
+    if method == 'initialize':
+        initialize(rid)
+    elif method == 'session/new':
+        if d['params']['mcpServers']:
+            assert os.getcwd() == d['params']['cwd'] == KNOWLEDGE
+            assert os.environ['INITIAL_AGENT_MODE'] == 'read-only'
+        new_session(rid, 'native-test')
+    elif method == 'session/prompt':
+        reply(rid, {'stopReason': 'end_turn'})
+"""
+    )
+    script.chmod(0o755)
+    session = MaintenanceSession(
+        "Review this batch.", "Inspect the Wiki.", threading.Event(), knowledge, Knowledge(),
+        phase=phase,
+    )
+    output = tmp_path / "attempt"
+    output.mkdir()
+    result = CodexAgent(AgentConfig(
+        codex_acp_binary=str(script), auth="chatgpt", timeout_seconds=10,
+    )).run(session, output)
+    assert result.status == "agent_stopped", result.details
 
 
 @pytest.mark.parametrize("experience,skill", [(False, False), (True, False), (False, True)])
@@ -101,7 +203,7 @@ def test_native_agent_process_tool_round_trip(tmp_path, monkeypatch, experience,
     home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(home))
     config = AgentConfig(
-        codex_binary=fake_codex(tmp_path, experience=experience, skill=skill),
+        codex_acp_binary=fake_codex(tmp_path, experience=experience, skill=skill),
         auth="chatgpt",
         timeout_seconds=10,
     )
@@ -114,15 +216,14 @@ def test_native_agent_process_tool_round_trip(tmp_path, monkeypatch, experience,
         if skill:
             published = {
                 **scope, "id": "finish-counter", "description": "Finish a ready counter.",
-                "version": 1, "status": "active", "required_tools": ["sf_step"],
+                "version": 1, "required_tools": ["sf_step"],
                 "experience_versions": {}, "applies_when": "The counter is ready.",
                 "inputs": "A ready counter.", "steps": ["Send finish."],
                 "verification": "Check completion.", "fallback": "Inspect the counter.",
             }
             knowledge.skills = {
                 "finish-counter": published,
-                "retired": {**published, "status": "retired"},
-                "elsewhere": {**published, "task_kind": "other"},
+                "elsewhere": {**published, "id": "elsewhere", "task_kind": "other", "execution_kind": "workspace"},
                 "needs-file-tools": {**published, "required_tools": ["sf_exec"]},
             }
             content = skill_markdown(published).replace('name: "finish-counter"\n', "")
@@ -130,14 +231,14 @@ def test_native_agent_process_tool_round_trip(tmp_path, monkeypatch, experience,
                 content + "\nRead this exact published procedure.\n"
             )
         session = LearningSession(
-            session, learning, KnowledgeStore(learning), knowledge, output, scope
+            session, learning, KnowledgeStore(learning), knowledge, output
         )
     result = CodexAgent(config).run(session, output)
     assert session.success and result.model == "native-test"
     assert result.status == "completed" and result.usage["total"]["totalTokens"] == 12
     compact = json.loads((output / "llm_trajectory.jsonl").read_text())
     assert compact["messages"] is None
-    assert compact["final_response"] == "Finished."
+    assert compact["final_response"] is None
     assert compact["calls"] == []
     ids = ["1", "2"] if experience or skill else ["1"]
     assert [row["tool_call_id"] for row in compact["tool_results"]] == ids
@@ -166,86 +267,78 @@ def test_native_agent_process_tool_round_trip(tmp_path, monkeypatch, experience,
 
 
 @pytest.mark.parametrize(
-    ("actions", "max_steps", "max_model_calls", "max_tool_calls", "reason", "executed"),
+    ("actions", "max_steps", "max_model_calls", "max_tool_calls", "reason", "executed", "alfworld"),
     [
-        (["wait", "wait", "finish"], 4, 5, 5, "terminal", ["wait", "wait", "finish"]),
-        (["wait", "wait"], 2, 5, 5, "step_limit", ["wait", "wait"]),
-        ([None, None], 4, 2, 5, "model_call_limit", []),
-        (["wait"], 4, 5, 1, "tool_call_limit", ["wait"]),
-        (["failed"], 4, 5, 5, "failed", []),
-        ([None], None, 5, 5, "agent_finished", []),
+        (["wait", "wait", "finish"], 4, 5, 5, "terminal", ["wait", "wait", "finish"], False),
+        (["wait", "wait"], 2, 5, 5, "step_limit", ["wait", "wait"], False),
+        pytest.param(["wait", "wait"], 2, 5, 5, "step_limit", ["wait", "wait"], True, id="alfworld"),
+        ([None, None], 4, 2, 5, "model_call_limit", [], False),
+        (["wait"], 4, 5, 1, "tool_call_limit", ["wait"], False),
+        (["failed"], 4, 5, 5, "error", [], False),
+        ([None], None, 5, 5, "agent_finished", [], False),
     ],
 )
 def test_native_continues_unfinished_step_episodes(
-    tmp_path, monkeypatch, actions, max_steps, max_model_calls, max_tool_calls, reason, executed
+    tmp_path, monkeypatch, actions, max_steps, max_model_calls, max_tool_calls, reason, executed,
+    alfworld,
 ):
     script = tmp_path / "continuing-codex"
     script.write_text(
         f"#!{sys.executable}\n"
-        + f"ACTIONS = {actions!r}\nMAX_STEPS = {max_steps!r}\n"
-        + """
-import json
-import sys
-
-if '--version' in sys.argv:
-    print('fake-codex-for-continuation-tests')
-    raise SystemExit
-
-def send(message):
-    print(json.dumps(message), flush=True)
-
-def complete(status):
-    send({'method': 'turn/completed', 'params': {'turn': {'id': turn, 'status': status}}})
-
+        + f"ACTIONS = {actions!r}\nMAX_STEPS = {max_steps!r}\nALFWORLD = {alfworld!r}\n"
+        + ACP_PEER
+        + r"""
 turns = 0
 state = None
 for line in sys.stdin:
     request = json.loads(line)
-    method = request.get('method')
-    request_id = request.get('id')
+    method, rid = request.get('method'), request.get('id')
     if method == 'initialize':
-        send({'id': request_id, 'result': {}})
-    elif method == 'thread/start':
-        assert turns == 0
-        send({'id': request_id, 'result': {
-            'thread': {'id': 'original-thread'}, 'model': 'fake', 'modelProvider': 'test',
-        }})
-    elif method == 'turn/start':
+        initialize(rid)
+    elif method == 'session/new':
+        instructions = request['params']['systemPrompt']['content'][0]['text']
+        assert ('sf_exec runs in the task environment' in instructions) == (MAX_STEPS is None)
+        new_session(rid, 'fake')
+    elif method == 'session/prompt':
         params = request['params']
-        assert params['threadId'] == 'original-thread'
-        assert params['effort'] == 'medium'
-        text = params['input'][0]['text']
+        assert params['sessionId'] == 'test-session'
+        assert json.loads(os.environ['CODEX_CONFIG'])['model_reasoning_effort'] == 'medium'
+        text = params['prompt'][0]['text']
         if turns:
-            assert f'{MAX_STEPS - sum(x == "wait" for x in ACTIONS[:turns])} environment steps' in text
-            assert json.loads(text.split('\\n\\n', 1)[1]) == (
+            instructions, public_state = text.split('\n\n', 1)
+            if ALFWORLD:
+                assert instructions == (
+                    'Continue the same task from the current environment state. '
+                    'Choose and execute the next action with sf_step.'
+                )
+            else:
+                remaining = MAX_STEPS - sum(x == 'wait' for x in ACTIONS[:turns])
+                assert f'{remaining} environment steps' in instructions
+            assert json.loads(public_state) == (
                 state or {'observation': 'A public room', 'available_actions': ['finish', 'wait'],
                           'done': False}
             )
         action = ACTIONS[turns]
         turns += 1
-        turn = f'turn-{turns}'
+        prompt_id = rid
         if action not in (None, 'failed'):
-            # The tool request can arrive while the client is waiting for the start response.
-            send({'id': f'action-{turns}', 'method': 'item/tool/call', 'params': {
-                'turnId': turn, 'tool': 'sf_step', 'arguments': {'action': action},
-            }})
-        send({'id': request_id, 'result': {'turn': {'id': turn}}})
-        if action in (None, 'failed'):
-            complete('failed' if action == 'failed' else 'completed')
-    elif method == 'turn/interrupt':
-        assert request['params']['turnId'] == turn
-        send({'id': request_id, 'result': {}})
-        complete('interrupted')
-    elif request_id and request_id.startswith('action-'):
-        state = json.loads(request['result']['contentItems'][0]['text'])
+            tool(f'action-{turns}', 'sf_step', action=action)
+        elif action == 'failed':
+            send({'id': prompt_id, 'error': {'code': -32603, 'message': 'Synthetic failure'}})
+        else:
+            reply(prompt_id, {'stopReason': 'end_turn'})
+    elif method == 'session/cancel':
+        reply(prompt_id, {'stopReason': 'cancelled'})
+    elif rid and rid.startswith('mcp-action-'):
+        state = payload(request)
         if not state['done']:
-            complete('completed')
+            reply(prompt_id, {'stopReason': 'end_turn'})
 """
     )
     script.chmod(0o755)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
     config = AgentConfig(
-        codex_binary=str(script),
+        codex_acp_binary=str(script),
         reasoning_effort="medium",
         max_model_calls=max_model_calls,
         max_tool_calls=max_tool_calls,
@@ -255,11 +348,16 @@ for line in sys.stdin:
     if max_steps is None:
         session = WorkspaceToolSession("one", "Workspace task", threading.Event(), "one")
     else:
-        session = EpisodeSession(environment, "one", max_steps, tmp_path)
+        adapter = environment
+        if alfworld:
+            adapter = ALFWorldEnvironment(None)
+            monkeypatch.setattr(adapter, "reset", environment.reset)
+            monkeypatch.setattr(adapter, "step", environment.step)
+        session = EpisodeSession(adapter, "one", max_steps, tmp_path)
         if reason == "terminal":
             learning = LearningConfig(mode="frozen", experience=False, skills=False)
             session = LearningSession(
-                session, learning, KnowledgeStore(learning), Knowledge(), tmp_path, {}
+                session, learning, KnowledgeStore(learning), Knowledge(), tmp_path
             )
     result = CodexAgent(config).run(session, tmp_path)
     assert session.execution_result(result)["stopped_reason"] == reason
@@ -268,36 +366,135 @@ for line in sys.stdin:
     assert sum(json.loads(line)["type"] == "user_message" for line in rows) == len(actions)
 
 
+@pytest.mark.parametrize(
+    ("execution_cap", "total_cap", "submit_on", "reason", "user_turns"),
+    [
+        (2, 5, 2, "completed", 2),
+        (2, 3, None, "tool_call_limit", 1),
+        (1, 5, None, "execution_tool_call_limit", 1),
+        (2, 5, None, "continuation_limit", 4),
+        (2, 5, 4, "completed", 4),
+    ],
+)
+def test_spreadsheet_acp_continuation_and_tool_budgets(
+    tmp_path, monkeypatch, execution_cap, total_cap, submit_on, reason, user_turns
+):
+    script = tmp_path / "spreadsheet-acp"
+    hit_tool_limit = reason in {"tool_call_limit", "execution_tool_call_limit"}
+    script.write_text(
+        f"#!{sys.executable}\nSUBMIT_ON = {submit_on!r}\nHIT_TOOL_LIMIT = {hit_tool_limit!r}\n"
+        + ACP_PEER
+        + r"""
+turns = 0
+for line in sys.stdin:
+    request = json.loads(line)
+    method, rid = request.get('method'), request.get('id')
+    if method == 'initialize':
+        initialize(rid)
+    elif method == 'session/new':
+        instructions = request['params']['systemPrompt']['content'][0]['text']
+        assert instructions.count("The Codex session's read-only setting") == 1
+        assert 'check it with sf_exec in the destination directory' in instructions
+        assert 'Learning workflow' in instructions
+        assert 'Make exactly one tool call per step' in instructions
+        assert 'budget' not in instructions.lower()
+        new_session(rid, 'native-test')
+    elif method == 'session/prompt':
+        prompt_id = rid
+        turns += 1
+        params = request['params']
+        assert params['sessionId'] == 'test-session'
+        text = params['prompt'][0]['text']
+        if turns == 1:
+            assert text == 'Original benchmark prompt'
+            tool('recall', 'sf_memory_read')
+            assert 'goal' in payload(json.loads(sys.stdin.readline()))
+            tool('remember', 'sf_memory_update', goal='Fix workbook', subgoal='Submit workbook')
+            assert 'error' not in payload(json.loads(sys.stdin.readline()))
+            tool('edit', 'sf_exec', command='edit workbook')
+            assert payload(json.loads(sys.stdin.readline()))['exit_code'] == 0
+            if not HIT_TOOL_LIMIT:
+                reply(prompt_id, {'stopReason': 'end_turn'})
+        else:
+            assert text.startswith('Continue the same task using the existing workbook.')
+            assert 'call submit with {} now' in text
+            assert 'exactly one tool call per step' in text
+            assert 'budget' not in text.lower()
+            if turns == SUBMIT_ON:
+                tool('final', 'submit')
+                assert payload(json.loads(sys.stdin.readline())) == {'submitted': True, 'done': True}
+            else:
+                reply(prompt_id, {'stopReason': 'end_turn'})
+    elif method == 'session/cancel':
+        reply(prompt_id, {'stopReason': 'cancelled'})
+"""
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
+    calls = []
+    session = SpreadsheetBench2Session(
+        "Template/12_01", tmp_path, "Original benchmark prompt", "docker", "test",
+        60, threading.Event(), "test",
+    )
+
+    def execute(command):
+        calls.append(command)
+        return {"exit_code": 0, "stdout": "", "stderr": ""}
+
+    monkeypatch.setattr(session, "execute_command", execute)
+    learning = LearningConfig(mode="frozen", working_memory=True, experience=False, skills=False)
+    wrapped = LearningSession(
+        session, learning, KnowledgeStore(learning), Knowledge(), tmp_path
+    )
+    config = AgentConfig(
+        codex_acp_binary=str(script), max_tool_calls=execution_cap,
+        max_total_tool_calls=total_cap, timeout_seconds=10,
+    )
+
+    result = CodexAgent(config).run(wrapped, tmp_path)
+    assert result.status == reason
+    assert calls == ["edit workbook"]
+    assert session.done == (reason == "completed")
+    assert wrapped.extra_calls == 2
+    assert session.tool_calls == (2 if session.done else 1)
+    assert wrapped.tool_calls == session.tool_calls + 2
+    assert session.execution_result(result)["truncated"] == (reason != "completed")
+    rows = [
+        json.loads(line) for line in (tmp_path / "acp_trajectory.jsonl").read_text().splitlines()
+    ]
+    assert sum(row["type"] == "user_message" for row in rows) == user_turns
+
+
 @pytest.mark.parametrize("reasoning_in_response", [True, False])
 def test_native_trace_links_nested_calls_and_uses_encrypted_reasoning_evidence(
     tmp_path, reasoning_in_response
 ):
     root = tmp_path / "traces"
-    bundle = root / "trace-1"
+    bundle = root / "trace-1-thread"
     bundle.mkdir(parents=True)
     events = []
 
     def event(kind, **fields):
         events.append({"thread_id": "thread", "payload": {"type": kind, **fields}})
 
-    def record(index, request, output, *, reasoning_tokens):
-        request_path = f"request-{index}.json"
-        response_path = f"response-{index}.json"
-        (bundle / request_path).write_text(json.dumps(request))
-        (bundle / response_path).write_text(
-            json.dumps(
-                {
-                    "output_items": output,
-                    "token_usage": {"reasoning_output_tokens": reasoning_tokens},
-                }
-            )
+    frames = bytearray()
+
+    def payload_id(key, payload):
+        raw_id = key.encode()
+        data = json.dumps(payload).encode()
+        frames.extend(FRAME.pack(len(raw_id), len(data)) + raw_id + data)
+        return {"shard": 1, "raw_payload_id": key}
+
+    def record(index, prompt, output, *, reasoning_tokens):
+        parts = [payload_id(f"prompt-{index}-{i}", item) for i, item in enumerate(prompt)]
+        response_ref = payload_id(
+            f"response-{index}",
+            {"output_items": output, "token_usage": {"reasoning_output_tokens": reasoning_tokens}},
         )
-        event("inference_started", inference_call_id=index, request_payload={"path": request_path})
+        event("inference_started", inference_call_id=index, prepared_prompt_payload={"parts": parts})
         event(
-            "inference_completed",
-            inference_call_id=index,
-            response_id=f"response-{index}",
-            response_payload={"path": response_path},
+            "inference_completed", inference_call_id=index,
+            response_id=f"response-{index}", response_payload=response_ref,
         )
 
     initial = {"type": "message", "role": "user", "content": "task"}
@@ -312,33 +509,54 @@ def test_native_trace_links_nested_calls_and_uses_encrypted_reasoning_evidence(
         "call_id": "exec-1",
         "output": [
             {"type": "input_text", "text": "Script completed"},
-            {"type": "input_text", "text": json.dumps(printed)},
+            {"type": "input_text", "text": json.dumps({
+                "content": [{"type": "text", "text": json.dumps(printed)}],
+                "structuredContent": printed,
+                "isError": False,
+            })},
         ],
     }
     second_result = {"type": "custom_tool_call_output", "call_id": "exec-2", "output": "result"}
 
-    record("1", {"input": [initial]}, [first_tool], reasoning_tokens=0)
+    record("1", [initial], [first_tool], reasoning_tokens=0)
     event("code_cell_started", runtime_cell_id="cell-1", model_visible_call_id="exec-1")
     event("tool_call_started", tool_call_id="tool-1", requester={"runtime_cell_id": "cell-1"})
+    event(
+        "tool_call_runtime_ended", tool_call_id="tool-1",
+        runtime_payload=payload_id(
+            "fragmented-runtime-result",
+            [
+                '{"result":{"Ok":{"content":[{"type":"text","text":',
+                '}],"structuredContent":{"stdout":',
+                '},"_meta":{"sf-framework/toolCallId":"mcp-1"}}}}',
+            ],
+        ),
+    )
     event("tool_call_started", tool_call_id="tool-2", requester={"runtime_cell_id": "cell-1"})
     record(
         "2",
-        {"input": [first_result], "previous_response_id": "response-1"},
+        [initial, first_tool, first_result],
         [hidden, second_tool] if reasoning_in_response else [second_tool],
         reasoning_tokens=42,
     )
     event("code_cell_started", runtime_cell_id="cell-2", model_visible_call_id="exec-2")
     event("tool_call_started", tool_call_id="tool-3", requester={"runtime_cell_id": "cell-2"})
     last_messages = [initial, first_tool, first_result, hidden, second_tool, second_result]
-    last_request = (
-        {"input": [second_result], "previous_response_id": "response-2"}
-        if reasoning_in_response
-        else {"input": last_messages}
+    event(
+        "tool_call_runtime_ended", tool_call_id="tool-3",
+        runtime_payload=payload_id(
+            "runtime-result", {"result": {"Ok": {"_meta": {"sf-framework/toolCallId": "mcp-3"}}}},
+        ),
     )
-    record("3", last_request, [{"type": "message", "role": "assistant"}], reasoning_tokens=0)
+    record("3", last_messages, [{"type": "message", "role": "assistant"}], reasoning_tokens=0)
     (bundle / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events))
 
-    calls, messages, origins = read_codex_trace(root, "thread")
+    (bundle / "payloads").mkdir()
+    (bundle / "payloads/000001.zst").write_bytes(zstandard.compress(frames))
+    trace = CodexTrace(root, "thread")
+    assert trace.model_calls() == 3
+    calls, messages, origins, runtime_ids = trace.read()
+    assert runtime_ids == {"mcp-1": "tool-1", "mcp-3": "tool-3"}
     trajectory = AgentTrajectory()
     for call_id, payload in zip(("tool-1", "tool-2", "tool-3"), (printed, hidden_result, terminal)):
         trajectory.start_tool(call_id, "sf_step", {"action": "look"})
@@ -457,19 +675,21 @@ def test_long_tool_result_preview_keeps_both_ends_and_full_reference(tmp_path):
 
 def test_api_key_is_never_put_in_process_arguments(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("TEST_MODEL_KEY", "secret-test-value")
     cmd, env, provider = command_for(AgentConfig(auth="api_key", api_key_env="TEST_MODEL_KEY"))
     assert "secret-test-value" not in " ".join(cmd)
     assert env["TEST_MODEL_KEY"] == "secret-test-value"
     assert provider == "sf_api"
-    assert any('wire_api="responses"' in x for x in cmd)
+    assert cmd == ["codex-acp"]
+    assert json.loads(env["CODEX_CONFIG"])["model_providers"][provider]["wire_api"] == "responses"
 
 
 def test_configured_mcp_servers_are_disabled_per_invocation(tmp_path, monkeypatch):
     (tmp_path / "config.toml").write_text('[mcp_servers."some-server"]\ncommand="irrelevant"\n')
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    cmd, _, _ = command_for(AgentConfig())
-    assert 'mcp_servers."some-server".enabled=false' in cmd
+    _, env, _ = command_for(AgentConfig())
+    assert json.loads(env["CODEX_CONFIG"])["mcp_servers"] == {"some-server": {"enabled": False}}
 
 
 def test_missing_key_and_incompatible_login_fail_clearly(tmp_path, monkeypatch):
@@ -505,22 +725,21 @@ def test_native_cancel_interrupts_a_blocked_protocol_read(tmp_path, monkeypatch)
     script = tmp_path / "waiting-codex"
     script.write_text(
         f"#!{sys.executable}\n"
+        + ACP_PEER
         + """
-import json,sys
-if '--version' in sys.argv:
- print('fake-waiting-codex');raise SystemExit
 for line in sys.stdin:
- d=json.loads(line);m=d.get('method');i=d.get('id')
- if m=='initialize': print(json.dumps({'id':i,'result':{}}),flush=True)
- elif m=='thread/start': print(json.dumps({'id':i,'result':{'thread':{'id':'t'},'model':'fake','modelProvider':'test'}}),flush=True)
- elif m=='turn/start': print(json.dumps({'id':i,'result':{'turn':{'id':'u'}}}),flush=True)
+    d = json.loads(line)
+    if d.get('method') == 'initialize':
+        initialize(d['id'])
+    elif d.get('method') == 'session/new':
+        new_session(d['id'], 'fake')
 """
     )
     script.chmod(0o755)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
     stop = threading.Event()
     session = EpisodeSession(CounterEnv(), "one", 3, tmp_path, stop_event=stop)
-    config = AgentConfig(codex_binary=str(script), timeout_seconds=30)
+    config = AgentConfig(codex_acp_binary=str(script), timeout_seconds=30)
     timer = threading.Timer(0.3, stop.set)
     started = time.monotonic()
     timer.start()

@@ -1,6 +1,8 @@
 import json
 import threading
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 from test_core import CounterEnv
@@ -11,6 +13,7 @@ from sf_framework.config import AgentConfig, LearningConfig
 from sf_framework.core import EpisodeSession
 from sf_framework.knowledge import Knowledge, KnowledgeStore
 from sf_framework.learning_session import LearningSession
+from sf_framework.tasks.spreadsheetbench2 import SpreadsheetBench2Session
 
 
 @pytest.mark.parametrize("experience", [False, True])
@@ -94,7 +97,7 @@ def test_arbitrary_model_tool_call_loop_against_http_endpoint(
     if experience:
         learning = LearningConfig(mode="frozen", skills=False)
         session = LearningSession(
-            session, learning, KnowledgeStore(learning), Knowledge(), tmp_path, {}
+            session, learning, KnowledgeStore(learning), Knowledge(), tmp_path
         )
     try:
         result = ChatAgent(cfg).run(session, tmp_path)
@@ -150,3 +153,60 @@ def test_arbitrary_model_tool_call_loop_against_http_endpoint(
     step = tools[-1]
     assert step["result_ref"] == {"source": "tool_results", "tool_call_id": f"call-{count}"}
     assert resolve_tool_result(step, llm) == {"observation": "Done", "done": True}
+
+
+@pytest.mark.parametrize(
+    ("tool", "tool_turn", "reason", "expected_requests"),
+    [
+        ("submit", 2, "completed", 2),
+        ("submit", 4, "completed", 4),
+        (None, None, "continuation_limit", 4),
+        ("sf_exec", 1, "execution_tool_call_limit", 1),
+    ],
+)
+def test_spreadsheet_chat_agent_continuation_and_tool_limits(
+    tmp_path, monkeypatch, tool, tool_turn, reason, expected_requests
+):
+    import openai
+
+    received = []
+
+    def create(*, messages, **kwargs):
+        received.append([m.copy() for m in messages])
+        tool_calls = []
+        if len(received) == tool_turn:
+            args = {"command": "edit workbook"} if tool == "sf_exec" else {}
+            tool_calls = [SimpleNamespace(
+                id="task-tool", function=SimpleNamespace(name=tool, arguments=json.dumps(args))
+            )]
+        content = None if tool_calls else "The workbook is done."
+        message = SimpleNamespace(
+            content=content, tool_calls=tool_calls,
+            model_dump=lambda **_: {"role": "assistant", "content": content},
+        )
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(openai, "OpenAI", lambda **_: nullcontext(client))
+    monkeypatch.setenv("SF_TEST_KEY", "test-key")
+    session = SpreadsheetBench2Session(
+        "Template/12_01", tmp_path, "Original prompt", "docker", "test",
+        60, threading.Event(), "test",
+    )
+    monkeypatch.setattr(
+        session, "execute_command", lambda _: {"exit_code": 0, "stdout": "", "stderr": ""}
+    )
+    config = AgentConfig(
+        model="test", api_key_env="SF_TEST_KEY", max_tool_calls=1, max_total_tool_calls=2,
+        max_model_calls=8,
+    )
+    result = ChatAgent(config).run(session, tmp_path)
+    assert result.status == reason and session.done == (reason == "completed")
+    assert session.tool_calls == int(tool is not None)
+    assert len(received) == expected_requests
+    assert received[0][-1] == {"role": "user", "content": "Original prompt"}
+    assert "budget" not in received[0][0]["content"].lower()
+    for messages in received[1:]:
+        assert messages[-1]["role"] == "user"
+        assert "call submit with {} now" in messages[-1]["content"]
+        assert "budget" not in messages[-1]["content"].lower()

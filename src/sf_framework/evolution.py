@@ -4,7 +4,8 @@ import codecs
 import copy
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from difflib import unified_diff
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Literal
 
 from sf_framework.agents.trajectory import resolve_tool_result
 from sf_framework.config import Config
-from sf_framework.core import fingerprint, write_json
+from sf_framework.core import EpisodeCancelled, fingerprint, write_json
 from sf_framework.experience import (
     archive_attempt,
     attempt_id,
@@ -24,26 +25,46 @@ from sf_framework.experience import (
     trajectory_records,
 )
 from sf_framework.knowledge import (
-    SCOPE_FIELDS,
     Knowledge,
     KnowledgeStore,
     keyword_references,
-    matches_scope,
     wiki_date,
     wiki_documents,
     wiki_page,
 )
 from sf_framework.learning_session import STRING, tool
 from sf_framework.registry import agent
+from sf_framework.tasks.spreadsheetbench2 import (
+    ARCHIVED_VIEW_XLSX_TOOL,
+    archived_workbook_paths,
+    view_archived_workbook,
+)
 from sf_framework.wiki_edit import (
     edit_skill,
     ingest_pages,
-    lint_wiki,
     merge_experience_pages,
-    merge_keyword,
+    orphan_evidence_paths,
+    reconcile_keywords,
+    stage_evidence_pages,
 )
 
-MaintenancePhase = Literal["ingest", "dreaming", "skill"]
+WikiReviewPhase = Literal["lint", "consolidate"]
+MaintenancePhase = Literal["ingest", WikiReviewPhase, "skill"]
+
+
+@dataclass(frozen=True)
+class ArchivedReader:
+    execution_kind: str
+    tool: dict
+    find_paths: Callable[[Path, str], dict[str, Path]]
+    read: Callable[[Path, dict], dict]
+
+
+ARCHIVED_READ_TOOLS = {
+    "view_xlsx": ArchivedReader(
+        "spreadsheetbench2", ARCHIVED_VIEW_XLSX_TOOL, archived_workbook_paths, view_archived_workbook,
+    ),
+}
 
 
 class ProposalRejected(ValueError):
@@ -77,41 +98,61 @@ TEXT_EDITS = {
 }
 
 
-def _submit_tool() -> dict:
+def _page_edit_fields(paths: str) -> tuple[dict, dict]:
     page_path = {
         **STRING,
         "description": (
-            "Wiki-relative path experiences/<id>.md or evidences/<id>.md. "
+            f"Wiki-relative path {paths}. "
             "Use lowercase letters, digits, and hyphens in the ID, such as second-book."
         ),
     }
+    create = {
+        "type": "array",
+        "description": "New pages. Omit or leave empty when there are none.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "path": page_path,
+                "content": {**STRING, "description": "Complete Markdown with frontmatter index matching the page ID."},
+            },
+            "required": ["path", "content"],
+            "additionalProperties": False,
+        },
+    }
+    update = {
+        "type": "array",
+        "description": "Changes to existing pages. Preserve each page's frontmatter index. Omit or leave empty when there are none.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "path": page_path,
+                "edits": TEXT_EDITS,
+            },
+            "required": ["path", "edits"],
+            "additionalProperties": False,
+        },
+    }
+    return create, update
+
+
+def _evidence_submit_tool() -> dict:
+    create, update = _page_edit_fields("evidences/<id>.md")
+    return tool(
+        "sf_evidence_submit",
+        "Add or revise evidence in the current Wiki draft. Submit one or more evidence pages. "
+        "On success, evidence_paths lists the pages you can read with sf_wiki_read and cite "
+        "in experience edits. You can submit additional drafts before the final sf_submit.",
+        {"create_evidence": create, "update_evidence": update},
+        [],
+    )
+
+
+def _submit_tool(*, ingest: bool) -> dict:
+    paths = "experiences/<id>.md" if ingest else "experiences/<id>.md or evidences/<id>.md"
+    create, update = _page_edit_fields(paths)
     properties = {
-        "create_patterns": {
-            "type": "array",
-            "description": "New pages. Omit or leave empty when there are none.",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "path": page_path,
-                    "content": {**STRING, "description": "Complete Markdown with frontmatter."},
-                },
-                "required": ["path", "content"],
-                "additionalProperties": False,
-            },
-        },
-        "update_patterns": {
-            "type": "array",
-            "description": "Changes to existing pages. Omit or leave empty when there are none.",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "path": page_path,
-                    "edits": TEXT_EDITS,
-                },
-                "required": ["path", "edits"],
-                "additionalProperties": False,
-            },
-        },
+        "create_patterns": create,
+        "update_patterns": update,
         "add_keywords": {
             "type": "object",
             "description": (
@@ -123,8 +164,8 @@ def _submit_tool() -> dict:
         "update_index": {
             **STRING,
             "description": (
-                "Complete wiki/index.md with frontmatter and one line per experience. "
-                "After each link, use ': active — ' or ': retired — ' before the success or failure label."
+                "Complete wiki/index.md with frontmatter index set to 'index' and one line per experience. "
+                "After each link, use ': active — ' or ': retired — ', then applicability and strategy."
             ),
         },
         "append_log": {**STRING, "description": "Nonempty summary for this submission."},
@@ -135,31 +176,9 @@ def _submit_tool() -> dict:
         "When a review yields no edits, submit the unchanged complete index and a summary of the review. "
         "Returns accepted and done on success, or an error to correct and resubmit."
     )
+    if ingest:
+        description += " Submit experience edits here. Accepted evidence drafts are included automatically."
     return tool("sf_submit", description, properties, ["update_index", "append_log"])
-
-
-KEYWORD_MERGE_TOOL = tool(
-    "sf_keyword_merge",
-    "Merge active topic keywords into one source term or a new term. "
-    "Rewrite their active experience pages and archive the source terms replaced by the target. "
-    "Retired experience pages keep their original topics. "
-    "Returns the affected experience paths, retired_keywords, and the complete active vocabulary in keywords. "
-    "Returns the complete current map of active keyword references in keyword_references. "
-    "When the archive changes, also returns the complete archived_keywords vocabulary. "
-    "Commit the draft with sf_submit.",
-    {
-        "target": {**STRING, "description": "A keyword in sources or a term absent from the active vocabulary."},
-        "sources": {
-            "type": "array", "items": STRING, "minItems": 1, "uniqueItems": True,
-            "description": "Distinct active terms. Include at least one term different from the target.",
-        },
-        "keyword_description": {
-            **STRING,
-            "description": "Optional for a new target. Defaults to its archived description or an active page's Applies when.",
-        },
-    },
-    ["target", "sources"],
-)
 
 
 EXPERIENCE_MERGE_TOOL = tool(
@@ -182,7 +201,10 @@ EXPERIENCE_MERGE_TOOL = tool(
         },
         "content": {
             **STRING,
-            "description": "Complete Markdown and frontmatter for the active target. Include every source's evidence and counterexamples.",
+            "description": (
+                "Complete Markdown with frontmatter index matching the target ID. "
+                "Include every source's evidence and counterexamples."
+            ),
         },
         "keyword": {**STRING, "description": "One topic used by a source, or a new topic. Sets the target's keywords field."},
         "keyword_description": {**STRING, "description": "Required for a new topic. Briefly describe where it applies."},
@@ -195,7 +217,9 @@ def _skill_submit_tool() -> dict:
     return tool(
         "sf_skill_submit",
         "Submit one Skill candidate for validation. Create a new SKILL.md with content, or "
-        "patch an existing SKILL.md with edits. Explain the basis in purpose. "
+        "patch an existing SKILL.md with edits. In the resulting page's frontmatter, list only "
+        "essential tools in required_tools. Use required_tools: [] for a procedure with no "
+        "tool dependency. Explain the basis in purpose. "
         "Returns accepted and done on success, or an error to correct and resubmit.",
         {
             "action": {"type": "string", "enum": ["create", "patch"]},
@@ -205,11 +229,11 @@ def _skill_submit_tool() -> dict:
             },
             "content": {
                 **STRING,
-                "description": "For create only. Supply complete SKILL.md with YAML frontmatter.",
+                "description": "For create only. Supply complete SKILL.md with frontmatter index matching the skill name.",
             },
             "edits": {
                 **TEXT_EDITS,
-                "description": "For patch only. Apply small, exact text patches in the given order.",
+                "description": "For patch only. Apply small, exact text patches in order and preserve the frontmatter index.",
             },
             "purpose": {
                 **STRING,
@@ -240,27 +264,21 @@ class MaintenanceSession:
         "minimum": 0,
         "description": "Defaults to 0. Continue with next_offset and the same other arguments.",
     }
-    listing = " Returns path, entries with path and type, and next_offset (null on the last page)."
-    text_page = " Returns path, content, and next_offset (null on the last page)."
+    mcp_result = (
+        " In Codex exec, read these fields from the MCP response's structuredContent object."
+    )
+    listing = (
+        " Returns path, entries with path and type, and next_offset (null on the last page)."
+        + mcp_result
+    )
+    text_page = " Returns path, content, and next_offset (null on the last page)." + mcp_result
     read_tools = [
-        tool(
-            "sf_wiki_lint",
-            "Find evidence link issues in the current Wiki draft. Returns orphan_evidence paths "
-            "with no incoming experience link and orphan_experiences paths with no valid links "
-            "under Evidence or Counterexamples. experiences_without_support lists pages with no "
-            "valid link under Evidence, including pages that have valid Counterexamples. "
-            "Reconciles the active keyword list with active "
-            "experiences automatically. Returns keyword_repairs with archived_unused and added_missing, "
-            "plus the complete mapping for each changed vocabulary. Takes no arguments.",
-            {},
-            [],
-        ),
         tool(
             "sf_raw_tool_result",
             "Follow an ACP result_ref to the full tool result in the same attempt. "
             "Returns path, tool_call_id, tool, content as JSON text, and next_offset "
             "(null on the last page). Join the pages before parsing the JSON."
-            " Returns an error for an unknown call or a missing result.",
+            " Returns an error for an unknown call or a missing result." + mcp_result,
             {
                 "path": {**STRING, "description": "Attempt directory, such as raw/<attempt-id>."},
                 "tool_call_id": {**STRING, "description": "Exact tool_call_id from the ACP event."},
@@ -288,10 +306,7 @@ class MaintenanceSession:
         ),
         tool(
             "sf_raw_read",
-            "Read a UTF-8 file under raw/. Offset is measured in bytes."
-            + text_page
-            + " Inside Codex exec, the awaited tool call returns a JSON string. "
-            "Parse the entire returned string with JSON.parse before accessing content or next_offset.",
+            "Read a UTF-8 file under raw/. Offset is measured in bytes." + text_page,
             {
                 "path": {**STRING, "description": "File path from sf_raw_list, including raw/."},
                 "offset": offset,
@@ -319,30 +334,40 @@ class MaintenanceSession:
         validate: Callable[[dict], object] | None = None,
         *,
         phase: MaintenancePhase,
-        operation: str | None = None,
+        archived_paths: dict[str, set[str]] | None = None,
+        evidence_sources: Sequence[dict] = (),
     ):
         self.prompt = prompt
         self.instructions = instructions
         self.stop_event = stop_event
         self.workspace = workspace
+        self.agent_cwd = workspace.resolve()
         self.knowledge = knowledge
         self.phase = phase
+        self.archived_paths = archived_paths or {}
+        self.evidence_sources = evidence_sources
         skill = phase == "skill"
         available_reads = {"sf_wiki_list", "sf_wiki_read"}
-        if phase == "dreaming":
-            available_reads.update({"sf_raw_tool_result", "sf_wiki_lint"})
+        if phase in {"lint", "consolidate"}:
+            available_reads.add("sf_raw_tool_result")
         elif phase == "ingest":
             available_reads.update({"sf_raw_list", "sf_raw_read", "sf_raw_tool_result"})
-        submit = _skill_submit_tool() if skill else _submit_tool()
+        if any(self.archived_paths.values()):
+            available_reads.add("sf_raw_list")
+        submit = _skill_submit_tool() if skill else _submit_tool(ingest=phase == "ingest")
         self.submit_name = submit["name"]
         self.tools = [item for item in self.read_tools if item["name"] in available_reads] + [submit]
-        if phase == "dreaming" and operation == "consolidate":
-            self.tools.extend([KEYWORD_MERGE_TOOL, EXPERIENCE_MERGE_TOOL])
+        self.tools.extend(ARCHIVED_READ_TOOLS[name].tool for name in self.archived_paths)
+        if phase == "ingest":
+            self.tools.append(_evidence_submit_tool())
+        elif phase == "consolidate":
+            self.tools.append(EXPERIENCE_MERGE_TOOL)
         self.tool_names = {item["name"] for item in self.tools}
         self.submit_fields = submit["inputSchema"]["properties"].keys()
         self.tool_calls = 0
         self.proposal = None
         self.merge_operations: list[dict] = []
+        self.evidence_edits: list[dict] = []
         self.validate = validate
         self.validation_error: str | None = None
 
@@ -354,18 +379,12 @@ class MaintenanceSession:
         self.tool_calls += 1
         if name not in self.tool_names:
             return {"error": f"Tool {name} is unavailable in the {self.phase} phase"}
-        if name == "sf_wiki_lint":
-            if arguments != {}:
-                return {"error": "Pass an empty object"}
-            draft = copy.copy(self.knowledge)
-            findings = lint_wiki(draft)
-            changes = _keyword_changes(self.knowledge, draft)
-            self.knowledge = draft
-            return {**findings, **changes}
-        if name == "sf_keyword_merge":
-            return self._merge_keyword(arguments)
+        if name in self.archived_paths:
+            return self._read_archived_artifact(name, arguments)
         if name == "sf_experience_merge":
             return self._merge_experiences(arguments)
+        if name == "sf_evidence_submit":
+            return self._submit_evidence(arguments)
         if name != self.submit_name:
             if not isinstance(arguments, dict):
                 return {"error": "Provide tool arguments as an object"}
@@ -380,6 +399,12 @@ class MaintenanceSession:
                     return self._read_tool_result(path, arguments.get("tool_call_id"), offset)
                 if name.startswith("sf_wiki_"):
                     return self._read_wiki(path, offset, listing=name == "sf_wiki_list")
+                if name == "sf_raw_list" and self.phase != "ingest":
+                    if not any(
+                        Path(file).is_relative_to(path)
+                        for paths in self.archived_paths.values() for file in paths
+                    ):
+                        raise ValueError("Use a Raw directory with artifacts in the current review")
                 return self._read_raw(path, offset, listing=name == "sf_raw_list")
             except (OSError, OverflowError, RuntimeError, ValueError, KeyError, TypeError, IndexError):
                 return {"error": "The requested path or offset is unavailable"}
@@ -390,8 +415,10 @@ class MaintenanceSession:
             if unsupported:
                 raise ValueError(f"Unsupported {name} fields: {', '.join(sorted(unsupported))}")
             proposal = arguments
+            if self.evidence_edits:
+                proposal = {**proposal, "evidence_edits": self.evidence_edits.copy()}
             if self.merge_operations:
-                proposal = {**arguments, "merge_operations": self.merge_operations.copy()}
+                proposal = {**proposal, "merge_operations": self.merge_operations.copy()}
             if self.validate is not None:
                 self.validate(proposal)
         except ValueError as exc:
@@ -400,31 +427,17 @@ class MaintenanceSession:
         self.proposal = proposal
         return {"accepted": True, "done": True}
 
-    def _merge_keyword(self, arguments: object) -> dict:
-        schema = KEYWORD_MERGE_TOOL["inputSchema"]
-        if not isinstance(arguments, dict) or set(schema["required"]) - arguments.keys():
-            return {"error": "Provide target and sources"}
-        if arguments.keys() - schema["properties"].keys():
-            return {"error": "Unsupported sf_keyword_merge arguments"}
-        updated = wiki_date()
-        draft = copy.deepcopy(self.knowledge)
+    def _submit_evidence(self, arguments) -> dict:
+        draft = copy.copy(self.knowledge)
+        draft.pages = self.knowledge.pages.copy()
+        draft.evidences = self.knowledge.evidences.copy()
         try:
-            affected, retired = merge_keyword(draft, arguments, updated)
+            paths = stage_evidence_pages(draft, arguments, self.evidence_sources)
         except ValueError as exc:
-            return {"error": str(exc)}
-        changes = _keyword_changes(self.knowledge, draft)
+            return {"accepted": False, "done": False, "error": str(exc)}
         self.knowledge = draft
-        self.merge_operations.append({
-            "tool": "sf_keyword_merge", "arguments": copy.deepcopy(arguments), "date": updated,
-        })
-        return {
-            "target": arguments["target"],
-            "sources": arguments["sources"].copy(),
-            "retired_keywords": retired,
-            "affected_paths": [f"wiki/{wiki_page(item['id'])}" for item in affected],
-            "keyword_references": keyword_references(draft),
-            **changes,
-        }
+        self.evidence_edits.append(copy.deepcopy(arguments))
+        return {"accepted": True, "done": False, "evidence_paths": paths}
 
     def _merge_experiences(self, arguments: object) -> dict:
         schema = EXPERIENCE_MERGE_TOOL["inputSchema"]
@@ -466,16 +479,39 @@ class MaintenanceSession:
             raise ValueError("Archive is still being staged")
         return target
 
+    def _read_archived_artifact(self, name: str, arguments: object) -> dict:
+        path = arguments.get("file_path") if isinstance(arguments, dict) else None
+        if not isinstance(path, str) or "\0" in path:
+            return {"error": "Provide a knowledge-relative archive path in file_path."}
+        try:
+            target = self._raw_path(path)
+            raw_path = Path(path).as_posix()
+            if raw_path not in self.archived_paths[name] or target != self.workspace / raw_path:
+                raise ValueError("Use an archived file supported by this viewer in the current review.")
+            if not target.is_file():
+                raise ValueError("The archived file is missing.")
+            return ARCHIVED_READ_TOOLS[name].read(target, arguments)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"error": str(exc)}
+
     def _read_raw(self, path: str, offset: int, *, listing: bool) -> dict:
         target = self._raw_path(path)
         relative = Path(path)
         if listing:
+            if relative == Path("raw") and self.phase != "ingest":
+                attempts = {
+                    Path(file).parts[1]
+                    for paths in self.archived_paths.values() for file in paths
+                }
+                children = [target / attempt for attempt in sorted(attempts)]
+            else:
+                children = sorted(target.iterdir())
             entries = [
                 {
                     "path": item.relative_to(self.workspace).as_posix(),
                     "type": "directory" if item.is_dir() else "file",
                 }
-                for item in sorted(target.iterdir())
+                for item in children
                 if not item.is_symlink()
                 and (relative != Path("raw") or not item.name.startswith(".attempt-"))
             ]
@@ -531,7 +567,7 @@ class MaintenanceSession:
             raise ValueError("Skill pages are available during batch maintenance")
         documents = {
             f"wiki/{name}": value
-            for name, value in wiki_documents(self.knowledge).items()
+            for name, value in wiki_documents(self.knowledge, include_scope=self.phase != "skill").items()
             if self.phase != "ingest" or not name.startswith("skills/")
         }
         path = relative.as_posix()
@@ -564,6 +600,45 @@ class MaintenanceSession:
         }
 
 
+def _archived_review(
+    root: Path, sources: Sequence[dict], references: Sequence[dict],
+) -> dict[str, set[str]]:
+    attempts = {}
+    for source in (*sources, *references):
+        attempt_id = source.get("id") or source.get("attempt_id")
+        if not isinstance(attempt_id, str) or not attempt_id or Path(attempt_id).name != attempt_id:
+            continue
+        if attempt_id in {".", ".."} or attempt_id.startswith(".attempt-"):
+            continue
+        if not source.get("task_id"):
+            continue
+        attempts.setdefault(attempt_id, []).append(source)
+    tool_paths = {}
+    for name, reader in ARCHIVED_READ_TOOLS.items():
+        for attempt_id, records in attempts.items():
+            if not any(record.get("execution_kind") == reader.execution_kind for record in records):
+                continue
+            attempt = root / "raw" / attempt_id
+            if not attempt.is_dir() or attempt.resolve() != attempt:
+                continue
+            task_id = records[0]["task_id"]
+            paths = reader.find_paths(attempt, task_id)
+            if not paths:
+                try:
+                    events = trajectory_records(attempt, "acp_trajectory")
+                except (OSError, ValueError):
+                    continue
+                if not any(
+                    event.get("type") == "tool_call" and event.get("tool") == name
+                    for event in events
+                ):
+                    continue
+            tool_paths.setdefault(name, set()).update(
+                path.relative_to(root).as_posix() for path in paths.values()
+            )
+    return tool_paths
+
+
 def propose(
     config: Config,
     instruction: str,
@@ -575,10 +650,14 @@ def propose(
     store: KnowledgeStore,
     knowledge: Knowledge,
     validate: Callable[[dict], object] | None = None,
+    artifact_sources: Sequence[dict] = (),
 ) -> dict | None:
     context = {**context, "keywords": knowledge.active_keywords}
-    operation = context.get("operation")
-    if phase == "dreaming" and operation == "consolidate":
+    archived_paths = _archived_review(
+        store.root, artifact_sources,
+        list(knowledge.evidences.values()) if phase != "ingest" else (),
+    )
+    if phase == "consolidate":
         context["keyword_references"] = keyword_references(knowledge)
     prompt = instruction + "\n" + json.dumps(
         {**context, "phase": phase, "date": wiki_date()}, ensure_ascii=False
@@ -603,12 +682,15 @@ def propose(
         trial += 1
     attempt = output / f"attempt_{trial:03d}"
     attempt.mkdir()
-    role = "maintainer" if phase == "ingest" else "dreaming"
+    instructions = store.schema("maintainer") if phase == "ingest" else store.dreaming_schema(phase)
     session = MaintenanceSession(
-        prompt, store.schema(role), stop_event, store.root, knowledge, validate,
-        phase=phase, operation=operation,
+        prompt, instructions, stop_event, store.root, knowledge, validate,
+        phase=phase, archived_paths=archived_paths,
+        evidence_sources=artifact_sources if phase == "ingest" else (),
     )
-    result = agent(copy.deepcopy(config.maintainer_agent)).run(session, attempt)
+    settings = copy.deepcopy(config.maintainer_agent)
+    settings.max_total_tool_calls = None
+    result = agent(settings).run(session, attempt)
     write_json(attempt / "agent.json", vars(result))
     if stop_event.is_set():
         raise KeyboardInterrupt
@@ -624,7 +706,7 @@ def propose(
             if phase == "skill":
                 write_json(target, None)
                 return None
-            if phase == "dreaming":
+            if phase in {"lint", "consolidate"}:
                 raise ProposalRejected("Maintainer exited without an accepted sf_submit.")
         raise RuntimeError(f"Maintainer did not submit a proposal: {result.status}")
     write_json(target, session.proposal)
@@ -650,7 +732,7 @@ def update_wiki(
 
     response = propose(
         config,
-        "Ingest the supplied Raw directories and submit incremental Wiki edits.",
+        "Draft evidence from the supplied Raw directories, then use it to submit experience edits.",
         output,
         stop_event,
         phase="ingest",
@@ -661,6 +743,7 @@ def update_wiki(
         store=store,
         knowledge=knowledge,
         validate=validate,
+        artifact_sources=sources,
     )
     return validate(response)
 
@@ -694,6 +777,8 @@ class BatchIngestion:
         self.imported = set(self.knowledge.imported)
         self.has_new_attempts = False
         self.updates: list[dict] = []
+        self.source_errors: list[dict] = []
+        self.artifact_sources: list[dict] = []
         self.wiki_enabled = config.learning.experience or config.learning.skills
         for row in self.records:
             self._consume(row)
@@ -718,11 +803,23 @@ class BatchIngestion:
     def _consume(self, row: dict) -> None:
         sources = []
         for result in row["results"]:
-            archived = archive_attempt(self.store.root / "raw", self.run_dir, self.manifest, result)
-            if archived.name in self.imported:
+            try:
+                archived = archive_attempt(
+                    self.store.root / "raw", self.run_dir, self.manifest, result
+                )
+                if archived.name in self.imported:
+                    continue
+                source = load_attempt(self.run_dir, self.manifest, result, archive=archived)
+            except EpisodeCancelled:
+                raise
+            except Exception as exc:
+                self.source_errors.append({
+                    "attempt_id": attempt_id(self.manifest, result),
+                    "task_id": result["task_id"],
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
                 continue
             self.has_new_attempts = True
-            source = load_attempt(self.run_dir, self.manifest, result, archive=archived)
             if source is None:
                 continue
             sources.append(source)
@@ -762,91 +859,90 @@ def _active_experience_ids(knowledge: Knowledge) -> list[str]:
 def _wiki_catalog(knowledge: Knowledge) -> dict:
     return {
         "active_experience_ids": _active_experience_ids(knowledge),
-        "active_skill_ids": sorted(
-            key for key, skill in knowledge.skills.items() if skill["status"] == "active"
-        ),
+        "active_skill_ids": sorted(knowledge.skills),
         "skill_history": "wiki/skills/skill-history.md",
     }
 
 
 def _dream_step(
-    intake: BatchIngestion, knowledge: Knowledge, operation: str, instruction: str,
+    intake: BatchIngestion,
+    knowledge: Knowledge,
+    phase: WikiReviewPhase,
+    instruction: str,
+    *,
+    context: dict,
 ) -> tuple[Knowledge, list[dict], str]:
     def validate(proposal: dict) -> tuple[Knowledge, list[dict], str]:
-        repairing = operation == "repair_links"
-        if repairing and proposal.get("merge_operations"):
+        if phase == "lint" and proposal.get("merge_operations"):
             raise ValueError("Wiki merges belong to consolidate")
         staged, updates, summary = ingest_pages(knowledge, proposal, [], dreaming=True)
-        if repairing:
+        if phase == "lint":
             for update in updates:
                 entry_id = update["id"]
                 previous = knowledge.entries.get(entry_id)
                 current = staged.entries[entry_id]
                 if current["status"] != (previous or {}).get("status", "active"):
                     raise ValueError(f"Changing experience status belongs to consolidate: {entry_id}")
-                if previous is not None and current["scope"] != previous.get("scope", "source"):
-                    raise ValueError(f"Changing experience scope belongs to consolidate: {entry_id}")
         return staged, updates, summary
 
     response = propose(
         intake.config,
         instruction,
-        intake.output / "dreaming" / operation,
+        intake.output / "dreaming" / phase,
         intake.stop_event,
-        phase="dreaming",
-        context={**_wiki_catalog(knowledge), "operation": operation},
+        phase=phase,
+        context={**_wiki_catalog(knowledge), **context},
         store=intake.store,
         knowledge=knowledge,
         validate=validate,
+        artifact_sources=intake.artifact_sources,
     )
     return validate(response)
 
 
 def _dream(intake: BatchIngestion) -> tuple[Knowledge, dict, str]:
     knowledge = copy.copy(intake.knowledge)
-    before = lint_wiki(knowledge)
-    link_findings = ("orphan_evidence", "orphan_experiences", "experiences_without_support")
-    operations = []
-    if any(before[key] for key in link_findings):
-        operations.append(("repair_links", "Lint the Wiki draft and repair orphan pages and missing support links."))
+    keyword_repairs_before = reconcile_keywords(knowledge)
+    orphan_evidence_before = orphan_evidence_paths(knowledge)
+    phases: list[tuple[WikiReviewPhase, str, dict]] = []
+    if orphan_evidence_before:
+        phases.append((
+            "lint", "Review orphan evidence and link it to applicable experiences.",
+            {"orphan_evidence": orphan_evidence_before},
+        ))
     if knowledge.entries or knowledge.evidences or knowledge.skills:
-        operations.append(("consolidate", "Review the Wiki draft and merge or generalize experiences."))
+        phases.append(("consolidate", "Review the Wiki draft and merge or generalize experiences.", {}))
     steps, updates, summaries, rejections = {}, [], [], []
-    for operation, instruction in operations:
+    for phase, instruction, context in phases:
         try:
-            knowledge, changed, summary = _dream_step(intake, knowledge, operation, instruction)
+            knowledge, changed, summary = _dream_step(intake, knowledge, phase, instruction, context=context)
         except ProposalRejected as exc:
             reason = str(exc)
-            steps[operation] = {"accepted": False, "reason": reason}
+            steps[phase] = {"accepted": False, "reason": reason}
             rejections.append(reason)
-            summaries.append(f"Dreaming {operation} proposal rejected. {reason}")
+            summaries.append(f"Dreaming {phase} proposal rejected. {reason}")
         else:
-            steps[operation] = {"accepted": True}
+            steps[phase] = {"accepted": True}
             updates.extend(changed)
             summaries.append(summary)
 
-    decision = {"accepted": not rejections, "steps": steps, "updates": updates}
+    keyword_repairs_after = reconcile_keywords(knowledge)
+    orphan_evidence_after = orphan_evidence_paths(knowledge)
+    decision = {
+        "accepted": not rejections, "steps": steps, "updates": updates,
+        "keyword_repairs_before": keyword_repairs_before,
+        "keyword_repairs_after": keyword_repairs_after,
+        "orphan_evidence_before": [Path(path).stem for path in orphan_evidence_before],
+        "orphan_evidence_after": [Path(path).stem for path in orphan_evidence_after],
+    }
     if rejections:
         decision["reason"] = "\n".join(rejections)
-    for point, findings in (("before", before), ("after", lint_wiki(knowledge))):
-        decision[f"keyword_repairs_{point}"] = findings["keyword_repairs"]
-        for key in link_findings:
-            decision[f"{key}_{point}"] = [Path(path).stem for path in findings[key]]
     return knowledge, decision, "\n\n".join(summaries)
 
 
-def _skill_candidate(knowledge: Knowledge, scope: dict, patch: dict) -> dict:
-    scope = {key: scope[key] for key in SCOPE_FIELDS}
+def _skill_candidate(knowledge: Knowledge, patch: dict) -> dict:
     skill_id = identifier(patch)
     previous = knowledge.skills.get(skill_id)
-    if previous and any(previous.get(key) != value for key, value in scope.items()):
-        raise ValueError("A skill change must use its original execution scope")
-    if patch.get("operation") == "retire":
-        if previous is None:
-            raise ValueError("Cannot retire an unknown skill")
-        return {**previous, "status": "retired", "version": previous["version"] + 1}
-    if patch.get("operation") != "upsert":
-        raise ValueError("Expected upsert or retire")
     steps = patch.get("steps")
     if not isinstance(steps, list) or not 1 <= len(steps) <= 8:
         raise ValueError("Expected one to eight skill steps")
@@ -859,33 +955,30 @@ def _skill_candidate(knowledge: Knowledge, scope: dict, patch: dict) -> dict:
     if unknown:
         raise ValueError(f"Unknown Wiki experience IDs: {unknown}")
     cited = {entry_id: knowledge.entries[entry_id] for entry_id in sorted(ref_ids)}
-    compatible = [
-        entry for entry in cited.values()
-        if entry["status"] == "active" and matches_scope(entry, scope)
-    ]
-    if not compatible:
-        raise ValueError("A Skill must cite at least one active Wiki experience compatible with the validation scope")
     observed = {
-        ref["tool"] for entry in compatible for ref in entry["evidence"] if matches_scope(ref, scope)
+        ref["tool"]
+        for entry in cited.values()
+        if entry["status"] == "active"
+        for ref in entry["evidence"]
     }
-    tools = patch.get("required_tools")
-    if (
-        not isinstance(tools, list)
-        or not tools
-        or any(not isinstance(name, str) or name not in observed for name in tools)
-    ):
-        raise ValueError("Skill tools must be supported by compatible active Wiki evidence in the validation scope")
+    if not observed:
+        raise ValueError("A Skill must cite at least one active Wiki experience with supporting evidence")
+    tools = set(patch["required_tools"])
+    unsupported_tools = sorted(tools - observed)
+    if unsupported_tools:
+        raise ValueError(
+            "Skill tools must be supported by the cited active Wiki evidence. "
+            f"Unsupported tools in required_tools: {', '.join(unsupported_tools)}"
+        )
     return {
         "id": skill_id,
         "version": (previous["version"] if previous else 0) + 1,
-        "status": "active",
-        **scope,
-        **{
-            key: text_field(patch, key)
-            for key in ("description", "applies_when", "inputs", "verification", "fallback")
-        },
+        "description": text_field(patch, "description"),
+        "applies_when": text_field(patch, "applies_when"),
+        "inputs": "" if patch.get("inputs") == "" else text_field(patch, "inputs"),
+        **{key: text_field(patch, key) for key in ("verification", "fallback") if patch.get(key)},
         "steps": steps,
-        "required_tools": sorted(set(tools)),
+        "required_tools": sorted(tools),
         "experience_versions": {entry_id: entry["revision"] for entry_id, entry in cited.items()},
         "source_attempt_ids": sorted({ref["attempt_id"] for entry in cited.values() for ref in entry["evidence"]}),
     }
@@ -895,9 +988,10 @@ def _propose_skill(
     config: Config,
     store: KnowledgeStore,
     knowledge: Knowledge,
-    scope: dict,
     output: Path,
     stop_event: threading.Event,
+    *,
+    artifact_sources: Sequence[dict] = (),
 ) -> tuple[dict, str, str] | None:
     catalog = _wiki_catalog(knowledge)
     if not (catalog["active_experience_ids"] or catalog["active_skill_ids"]):
@@ -905,20 +999,21 @@ def _propose_skill(
 
     def validate(proposal: dict) -> tuple[dict, str, str]:
         patch, content, purpose = edit_skill(knowledge, proposal)
-        candidate = _skill_candidate(knowledge, scope, patch)
+        candidate = _skill_candidate(knowledge, patch)
         candidate.update(title=patch["title"], date=patch["date"])
         return candidate, content, purpose
 
     response = propose(
         config,
-        "Review the entire Wiki draft and Skill history, then propose a supported Skill change.",
+        "Review the Wiki index and Skill history, then use relevant evidence to propose a Skill change.",
         output,
         stop_event,
         phase="skill",
-        context={**catalog, "validation_scope": scope},
+        context=catalog,
         store=store,
         knowledge=knowledge,
         validate=validate,
+        artifact_sources=artifact_sources,
     )
     return validate(response) if response is not None else None
 
@@ -929,8 +1024,6 @@ def _validate_skill(
     base: Knowledge,
     candidate: Knowledge,
     output: Path,
-    *,
-    scope: dict,
 ) -> dict:
     from sf_framework.runner import run
 
@@ -938,7 +1031,7 @@ def _validate_skill(
     for task_id in validation:
         if [config.task.kind, task_id] in base.source_tasks:
             raise ValueError(f"Skill validation task is already an acquisition source: {task_id}")
-    def evaluate(label: str, knowledge: Knowledge) -> tuple[list[dict], float | None]:
+    def evaluate(label: str, knowledge: Knowledge) -> tuple[list[dict], float]:
         trial = copy.deepcopy(config)
         trial.run.root = None
         trial.run.task_ids = validation
@@ -953,32 +1046,26 @@ def _validate_skill(
             executor_schema=store.schema("executor"),
             validation_knowledge=knowledge,
         )
-        rows = [
-            {
-                "task_id": result["task_id"],
-                "score": result["score"],
-                "success": result["success"],
-                "attempt_directory": result["attempt_directory"],
-                "scored": result["evaluation"]["status"] == "completed"
+        results = {result["task_id"]: result for result in report["results"]}
+        rows = []
+        for task_id in validation:
+            result = results.get(task_id, {})
+            usable = (
+                result.get("evaluation", {}).get("status") == "completed"
                 and result["agent_status"] not in {"error", "failed", "interrupted", "timeout"}
-                and not result.get("agent", {}).get("details", {}).get("cleanup_error"),
-            }
-            for result in report["results"]
-        ]
-        if [row["task_id"] for row in rows] != validation or not all(row["scored"] for row in rows):
-            return rows, None
+                and not result.get("agent", {}).get("details", {}).get("cleanup_error")
+            )
+            rows.append({
+                "task_id": task_id,
+                "score": result["score"] if usable else 0.0,
+                "success": usable and result["success"],
+                "attempt_directory": result.get("attempt_directory"),
+                "score_source": "evaluation" if usable else "zero_for_failure",
+            })
         return rows, fmean(row["score"] for row in rows)
 
     candidate_results, candidate_mean = evaluate("candidate", candidate)
     manifest = json.loads((output / "candidate" / "manifest.json").read_text())
-    actual_scope = manifest["learning"]["scope"]
-    if any(actual_scope[key] != scope[key] for key in SCOPE_FIELDS):
-        return {
-            "accepted": False,
-            "reason": "candidate scope differs from the validation environment",
-            "actual_validation_scope": actual_scope,
-            "candidate_results": candidate_results,
-        }
     protocol = fingerprint(
         {
             "task_ids": sorted(validation),
@@ -989,7 +1076,7 @@ def _validate_skill(
                 key: manifest.get(key)
                 for key in (
                     "environment", "execution", "evaluation", "max_steps",
-                    "plugins_sha256", "agent_settings", "codex_version",
+                    "plugins_sha256", "agent_settings", "codex_acp_version",
                 )
             },
             "executor_schema": manifest["learning"]["schema_hashes"]["executor"],
@@ -1001,19 +1088,18 @@ def _validate_skill(
     if previous_best is None:
         baseline_results, previous_best = evaluate("baseline", base)
         initial_baseline = {"baseline_results": baseline_results, "baseline_mean_score": previous_best}
-    valid = previous_best is not None and candidate_mean is not None
-    accepted = valid and candidate_mean > previous_best
+    accepted = candidate_mean >= previous_best
+    if not accepted:
+        reason = "below the validation best"
+    else:
+        reason = "matched the validation best" if candidate_mean == previous_best else "new validation best"
     return {
         "accepted": accepted,
         "validation_protocol": protocol,
         "historical_best_mean_score": previous_best,
         "candidate_mean_score": candidate_mean,
         "best_mean_score": candidate_mean if accepted else previous_best,
-        "reason": (
-            ("new validation best" if accepted else "did not exceed the validation best")
-            if valid
-            else "validation execution or scoring failed"
-        ),
+        "reason": reason,
         "candidate_results": candidate_results,
         **initial_baseline,
     }
@@ -1074,6 +1160,8 @@ def ingest_group(
         },
         "knowledge": intake.knowledge.data(),
     }
+    if intake.source_errors:
+        pending["decision"]["source_errors"] = intake.source_errors
     write_json(output / ".pending-wiki.json", pending)
     return _publish_maintenance(store, output, pending)
 
@@ -1102,6 +1190,14 @@ def evolve(
     else:
         experience = [update for decision in ingestions for update in decision["experience"]]
         has_new_attempts = any(decision["has_new_attempts"] for decision in ingestions)
+    intake.artifact_sources = [
+        {
+            "id": attempt_id(manifest, result),
+            "task_id": result["task_id"],
+            "execution_kind": config.execution.kind,
+        }
+        for result in results
+    ]
     knowledge = intake.knowledge
     dream_decision = None
     updates, summary = [], ""
@@ -1112,13 +1208,10 @@ def evolve(
         updates = dream_decision["updates"]
     skill_decision = None
     if has_new_attempts and config.learning.skills:
-        scope = {
-            "task_kind": config.task.kind,
-            "execution_kind": config.execution.kind,
-        }
         try:
             proposal = _propose_skill(
-                config, store, knowledge, scope, output / "skill", stop_event,
+                config, store, knowledge, output / "skill", stop_event,
+                artifact_sources=intake.artifact_sources,
             )
         except ProposalRejected as exc:
             skill_decision = {"accepted": False, "reason": str(exc)}
@@ -1132,16 +1225,14 @@ def evolve(
                 candidate.skills[skill_id] = skill
                 candidate.pages[skill_path] = content
                 skill_decision = _validate_skill(
-                    config, store, knowledge, candidate, output / "validation", scope=scope,
+                    config, store, knowledge, candidate, output / "validation",
                 )
                 skill_decision.update(
                     skill_id=skill_id,
                     version=skill["version"],
                     candidate_wiki_revision=candidate.id,
                     proposal_summary=purpose,
-                    action=("retire" if skill["status"] == "retired"
-                            else "patch" if previous else "create"),
-                    validation_scope=scope,
+                    action="patch" if previous else "create",
                     experience_versions=skill["experience_versions"],
                     skill_diff="\n".join(unified_diff(
                         previous.splitlines(), content.splitlines(),
@@ -1180,6 +1271,8 @@ def evolve(
         },
         "knowledge": knowledge.data(),
     }
+    if intake.source_errors:
+        pending["decision"]["source_errors"] = intake.source_errors
     write_json(output / ".pending-wiki.json", pending)
     return _publish_maintenance(store, output, pending)["wiki_revision"]
 

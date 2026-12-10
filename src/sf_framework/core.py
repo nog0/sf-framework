@@ -53,6 +53,7 @@ class Grade:
     score: float
     success: bool
     details: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
 
 
 @dataclass(frozen=True)

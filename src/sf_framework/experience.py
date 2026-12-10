@@ -8,7 +8,9 @@ from tempfile import TemporaryDirectory
 
 from sf_framework.agents.trajectory import resolve_tool_result
 from sf_framework.core import fingerprint, write_json
-from sf_framework.knowledge import ENTRY_ID, SCOPE_FIELDS, Knowledge, matches_scope
+from sf_framework.knowledge import ENTRY_ID, SCOPE_FIELDS, Knowledge
+from sf_framework.tasks.spreadsheetbench2 import archived_workbook_paths
+from sf_framework.workspace_archive import copy_workspace_files
 
 
 def json_lines(path: Path) -> list[dict]:
@@ -39,6 +41,17 @@ def attempt_id(manifest: dict, result: dict) -> str:
     return value
 
 
+def raw_attempt_result(result: dict) -> dict:
+    stored = result.copy()
+    task_id = stored.pop("task_id", None)
+    evaluation = stored.get("evaluation")
+    details = evaluation.get("details") if isinstance(evaluation, dict) else None
+    if isinstance(task_id, str) and isinstance(details, dict) and "id" in details:
+        if str(details["id"]) in (task_id, task_id.rsplit("/", 1)[-1]):
+            stored["evaluation"] = {**evaluation, "details": {k: v for k, v in details.items() if k != "id"}}
+    return stored
+
+
 def run_attempts(
     run: Path, manifest: dict, *, attempt_dirs: list[Path] | None = None
 ) -> list[dict]:
@@ -66,6 +79,12 @@ def run_attempts(
         if row.get("run_fingerprint") == manifest["fingerprint"]:
             if _attempt_path(run, manifest, row) != path.parent:
                 raise ValueError(f"Result does not match its raw attempt directory: {path}")
+            if "task_id" not in row:
+                index = row.get("episode_index")
+                task_ids = manifest["task_ids"]
+                if type(index) is not int or not 0 <= index < len(task_ids):
+                    raise ValueError(f"Raw attempt index is outside its run: {path}")
+                row["task_id"] = task_ids[index]
             rows.append(row)
     return sorted(
         rows,
@@ -118,8 +137,26 @@ def archive_attempt(raw: Path, run: Path, manifest: dict, result: dict) -> Path:
             if not (source / "result.json").is_file():
                 raise ValueError(f"Raw source has no result.json: {source}")
             archived = json.loads((source / "result.json").read_text())
+            if isinstance(learning := archived.get("learning"), dict):
+                learning.pop("scope", None)
+            if isinstance(assessment := archived.get("evaluation"), dict):
+                assessment.pop("kind", None)
+            if archived.get("workspace_archived"):
+                workspace = source / "workspace"
+                if not workspace.is_symlink():
+                    for name in ("input", "artifacts"):
+                        copy_workspace_files(workspace / name, stage / "workspace" / name)
+            elif manifest.get("config", {}).get("execution", {}).get("kind") == "spreadsheetbench2":
+                paths = archived_workbook_paths(source, result["task_id"])
+                for role, path in paths.items():
+                    directory = "input" if role == "input_path" else "artifacts"
+                    destination = stage / "workspace" / directory / path.name
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(path, destination)
+                if paths:
+                    archived.update(workspace="workspace", workspace_archived=True)
             archived.update(reference, attempt_id=target.name)
-            write_json(stage / "result.json", archived)
+            write_json(stage / "result.json", raw_attempt_result(archived))
             try:
                 stage.rename(target)
             except OSError:
@@ -244,7 +281,7 @@ def _merge_experience(knowledge: Knowledge, source: dict, candidate: dict, entry
     old = knowledge.entries.get(entry_id)
     reference = {
         **source["events"][call_id],
-        "task_kind": source["task_kind"],
+        **{key: source[key] for key in SCOPE_FIELDS},
         "success": source["success"],
         "score": source["score"],
         "run_fingerprint": source["run_fingerprint"],
@@ -255,23 +292,17 @@ def _merge_experience(knowledge: Knowledge, source: dict, candidate: dict, entry
     if operation == "add" and old is None:
         if entry_id == "log":
             raise ValueError("Experience ID log is reserved for the Wiki maintenance log")
-        scope = candidate.get("scope", "source")
-        if scope not in ("source", "portable"):
-            raise ValueError("Experience scope must be source or portable")
-        tools = [reference["tool"]]
-        if scope == "portable":
-            tools = candidate.get("required_tools")
-            observed = {event["tool"] for event in source["events"].values()}
-            if not isinstance(tools, list) or any(
-                not isinstance(tool, str) or tool not in observed for tool in tools
-            ):
-                raise ValueError("Portable experience needs a list of observed required tools")
+        tools = candidate.get("required_tools", [reference["tool"]])
+        observed = {event["tool"] for event in source["events"].values()}
+        if not isinstance(tools, list) or any(
+            not isinstance(tool, str) or tool not in observed for tool in tools
+        ):
+            raise ValueError("required_tools must be observed tool names")
         reference["knowledge_exposed"] = bool(source["exposure"])
         entry = {
             "id": entry_id,
             "revision": 1,
             "status": "active",
-            "scope": scope,
             **{key: source[key] for key in SCOPE_FIELDS},
             **{
                 key: text_field(candidate, key)
@@ -282,12 +313,6 @@ def _merge_experience(knowledge: Knowledge, source: dict, candidate: dict, entry
             "counterexamples": [],
         }
     elif old and operation in {"support", "counterexample", "narrow", "retire", "revise"}:
-        if not matches_scope(old, source):
-            raise ValueError("Evidence belongs to a different execution scope")
-        if old.get("scope") == "portable" and not set(old["required_tools"]).issubset(
-            event["tool"] for event in source["events"].values()
-        ):
-            raise ValueError("Evidence does not exercise the portable experience's required tools")
         exposed = any(
             item["id"] == entry_id
             if item["kind"] == "experience"

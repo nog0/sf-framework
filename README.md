@@ -6,11 +6,13 @@
 
 ## 当前环境
 
-已创建 Conda 环境 `sf-framework`，Python 3.10。当前机器已安装 Codex CLI 0.166.0，原生集成使用其 app-server JSON-RPC 接口。
+已创建 Conda 环境 `sf-framework`，使用 Python 3.10。Codex 执行器通过 Agent Client Protocol（ACP）连接 `codex-acp`，工具通过同一条连接上的 MCP 注册。当前验证版本为 `@agentclientprotocol/codex-acp 2.12.1`。
 
 ```bash
 cd "/home/hb/projects/general self-evolving framework"
 conda activate sf-framework
+python -m pip install -e .
+export PATH="$PWD/.cache/codex-acp/node_modules/.bin:$PATH"
 sf doctor
 sf auth status
 ```
@@ -22,10 +24,13 @@ conda env create -f environment.yml
 conda activate sf-framework
 bash scripts/bootstrap.sh
 # 需要 Node.js 22+ 和可用的 Java；本机验证使用 Java 21。
-npm install -g @openai/codex@0.166.0
+npm install --prefix .cache/codex-acp --save-exact @agentclientprotocol/codex-acp@2.12.1
+export PATH="$PWD/.cache/codex-acp/node_modules/.bin:$PATH"
 sf setup alfworld
 sf setup webshop
 ```
+
+运行时使用 `codex-acp` 随附的 Codex。若单独安装了 ACP，可设置 `[agent].codex_acp_binary` 或传入 `--codex-acp-binary /path/to/codex-acp`。`sf auth login` 和 `sf auth status` 继续使用 Codex CLI 的登录能力。
 
 `requirements/benchmarks.txt` 是 Python 3.10 的兼容依赖配置；`requirements/installed.lock.txt` 保存本机安装版本。环境源码、任务数据和奖励函数沿用官方，但依赖版本并非 2022 年 WebShop requirements 的逐项复刻，尤其 spaCy 和英文模型版本可能影响文本匹配细节。每次运行都会保存完整包版本。
 
@@ -60,7 +65,7 @@ sf auth login --method chatgpt --device-auth
 
 ALFWorld 的账号运行配置使用 `gpt-6-luna` 和 `high`，默认结果目录为 `runs/alfworld-codex-luna-high`。WebShop 使用 `gpt-6-luna` 和 `medium`，默认结果目录为 `runs/webshop-codex-luna-medium`。框架支持通过 `--model` 覆盖模型。省略配置中的 `agent.model` 时，跟随 Codex 用户默认模型。
 
-长期设置推理强度，在对应 TOML 的 `[agent]` 下填写 `reasoning_effort = "medium"`。命令行 `--reasoning-effort` 优先于配置文件；省略这两处时沿用 Codex 配置。这个项目使用的字段名是 `reasoning_effort`，由适配器传给 Codex 的 `turn/start.effort`。明确指定模型、推理强度：
+长期设置推理强度，在对应 TOML 的 `[agent]` 下填写 `reasoning_effort = "medium"`。命令行 `--reasoning-effort` 优先于配置文件；省略这两处时沿用 Codex 配置。启动 ACP 会话时，框架核对适配器报告的模型和推理强度。明确指定模型、推理强度：
 
 ```bash
 sf run --config configs/alfworld.codex.toml \
@@ -68,7 +73,7 @@ sf run --config configs/alfworld.codex.toml \
   --episodes 10 --output runs/alfworld-model-a
 ```
 
-指定的模型不会被框架静默替换。实际 model/provider、推理强度、Codex 版本和 token 使用信息写入结果。可使用 `--codex-home /path/to/separate-codex-home` 复用其他登录目录；框架不会修改全局 Codex 配置。
+指定的模型不会被框架静默替换。实际 model/provider、推理强度、codex-acp 版本和 token 使用信息写入结果。可使用 `--codex-home /path/to/separate-codex-home` 复用其他登录目录；框架不会修改全局 Codex 配置。
 
 ## API 密钥与非 GPT 模型
 
@@ -140,7 +145,7 @@ sf run --config configs/workspace.codex.toml --output runs/workspace-demo
 
 `task.kind = "workspace"` 从任务目录读取 `instruction.md`，将可选的 `input/` 拷贝到每局独立的 `workspace/`。`execution.kind = "workspace"` 用 `sf_exec({"command": "..."})` 提供容器内的 Shell。命令从 `/workspace` 开始执行，容器使用只读根文件系统、独立工作区和禁用网络。任务用时间和工具调用预算，`run.max_steps` 留空。最终工作区保存在本局尝试目录中。
 
-执行结束且容器停止后，`evaluation.kind = "file_text"` 读取 `evaluation.options.path` 指定的交付物，以去除首尾空白后的 UTF-8 文本与 `expected` 比较。Agent 的结束状态和评分器状态分别保存在 `result.json` 的 `agent_status` 和 `evaluation` 中。执行后端、评分器和镜像 ID 都计入断点续跑校验。
+执行结束且容器停止后，`evaluation.kind = "file_text"` 读取 `evaluation.options.path` 指定的交付物，以去除首尾空白后的 UTF-8 文本与 `expected` 比较。Agent 的结束状态和评分器状态分别保存在 `result.json` 的 `agent_status` 和 `evaluation` 中。任务类型、执行方式和评分器配置记录在运行的 `manifest.json` 中。执行后端、评分器和镜像 ID 都计入断点续跑校验。
 
 自定义评分器可将 `evaluation.kind` 设为 `module:factory`。工厂接收 `EvaluationConfig`。评分器实现 `metadata(task_metadata) -> dict`（可提供 `score_range`）和 `evaluate(episode: EvaluationInput) -> Grade`。评分输入包含 agent 结果和本局输出目录，并按执行方式提供环境结果或最终工作区。评分器可以独立于 agent 和执行后端更换。
 
@@ -281,7 +286,9 @@ sf run --config configs/webshop.codex.toml --all --workers 4 \
 
 交互终端原地刷新总进度和带边框的 worker 表格，显示任务状态、工具调用次数和最近一次调用。进度区显示本次启动的已用时间，并根据本轮完成任务的速度估算总时长和剩余时长。样本不足时显示 `—`。重定向标准错误时，进度退回为普通文本，每个执行完的任务输出一条结果。最终 JSON 汇总输出到标准输出，`summary.json` 由主调度器按任务列表顺序写入。并行请求共用账号额度。
 
-配置中的 `run.task_ids` 可以指定固定任务；也可通过 `--start N --episodes K` 选择连续子集。相同模型预算和任务列表下比较不同 agent。`max_steps` 控制环境动作；`agent.max_tool_calls` 控制工具调用；`agent.max_model_calls` 控制模型请求，Codex 以 token 使用更新通知观测请求数，内部网络重试不单独计数；`timeout_seconds` 控制单局 agent 时间。
+配置中的 `run.task_ids` 可以指定固定任务；也可通过 `--start N --episodes K` 选择连续子集。相同模型预算和任务列表下比较不同 agent。`max_steps` 控制环境动作。`agent.max_tool_calls` 限制执行者调用 benchmark 工具的次数，`agent.max_total_tool_calls` 限制执行工具和学习工具的合计次数，必须大于或等于 `max_tool_calls`，省略时两者使用同一个数值。维护者、Dreaming 和 Skill 提案使用各自的 `max_tool_calls`。任务结果保存 `execution_tool_calls`、`learning_tool_calls` 和合计 `tool_calls`。`agent.max_model_calls` 和 `timeout_seconds` 分别控制模型请求和单局 agent 时间。
+
+SpreadsheetBench2 启动指令要求每一步恰好调用一个工具，等待结果后再继续。如果模型结束回复时还未调用 `submit`，并且两档工具预算、模型预算和时间都允许，框架会在原会话中提示模型继续，已经完成时直接提交。`submit` 同时占用一次执行和总调用额度。
 
 ```bash
 sf run --config configs/alfworld.codex.toml --all --output runs/alfworld-full --resume
@@ -354,11 +361,11 @@ runs/<name>/
         └── .state.json
 ```
 
-框架从包内 `src/sf_framework/schemas/` 加载规则。每组轨迹摄入使用 `maintainer/AGENTS.md`。Dreaming 与 Skill 提案各自开启会话，直接使用独立的 `dreaming/AGENTS.md`，共用 `[maintainer]` 的模型配置。执行 Agent 的工具由 `working_memory`、`experience` 和 `skills` 开关控制。`frozen` 只加载执行规则。运行清单记录规则指纹，修改规则后要用新的运行目录。
+框架从包内 `src/sf_framework/schemas/` 加载规则。每组轨迹摄入使用 `maintainer/AGENTS.md`。Dreaming 的 `lint`、`consolidate` 和 `skill` 各自开启会话。每个会话加载 `dreaming/AGENTS.md`，再按 `phase` 追加 `repair_links.md`、`consolidate.md` 或 `skill.md`，共用 `[maintainer]` 的模型配置。执行 Agent 的工具由 `working_memory`、`experience` 和 `skills` 开关控制。`frozen` 只加载执行规则。运行清单记录规则指纹，修改规则后要用新的运行目录。
 
 `wiki/.state.json` 是当前 Wiki 的结构化数据来源。它保存经验、标准主题词、Skill、证据引用、已导入尝试、维护历史和验证集的历史最高分。框架用它加载知识、对导入去重、判断 Skill 是否晋升，并据此生成 Markdown 页面。
 
-对旧工作区首次运行 `evolve` 或执行历史导入时，框架从旧的 `current.json` 迁移当前知识和验证纪录，生成新的 `wiki/`。旧目录作为原始归档留存。选择工作区使用 `learning.root`，旧配置中的 `learning.snapshot` 需要移除。
+经验页按适用条件和策略组织，可同时引用成功和失败的尝试。经验索引使用 `状态 — 适用情形 — 策略`，任务结果继续记录在 Raw 和证据中。使用新版 Wiki 时选择新的 `learning.root`。可通过 `sf learn --from-run` 从旧运行导入原始执行记录。
 
 在现有 benchmark 配置的副本中加入以下参数。将任务 ID 替换为该配置下的实际 ID，可用 `sf tasks` 查看。`task_ids` 用于获取经验，`validation_task_ids` 用于评估 Skill 候选，两组任务互斥。另选一组任务做最终冻结评测。旧配置中的 `regression_task_ids` 可以删掉，加载旧配置时框架会忽略该项。
 
@@ -372,7 +379,6 @@ workers = 1
 mode = "evolve"
 working_memory = true
 experience = true
-evidence = true
 skills = true
 mini_batch_size = 1
 batch_size = 1
@@ -382,13 +388,17 @@ validation_task_ids = ["<validation-task>"]
 
 执行 Agent 用 `[agent]` 配置。可另外添加 `[maintainer]`，它支持与 `[agent]` 相同的后端、模型、认证和预算字段，按该角色的默认值补全省略的字段。省略整段时，框架用执行 Agent 的配置创建独立的维护会话。
 
+`acp_trajectory.jsonl` 记录任务消息、框架工具调用和结果预览。`llm_trajectory.jsonl` 收录 Codex 最后一次模型请求的完整上下文和各次推理的调用索引。`result_ref` 指向完整结果。工具结果只在 JS 内部使用或随任务终止时，完整结果仍保存在 LLM 轨迹的 `tool_results` 中。通过 Codex 的 `exec` 调用 MCP 工具时，从返回对象的 `structuredContent` 读取业务字段。
+
 维护会话根据 `new_raw_directories` 摄入轨迹。自动训练把一组中可摄入的目录按任务顺序交给同一次维护会话。历史导入把选中且可摄入的目录交给同一次维护会话。先用 `sf_raw_list` 和 `sf_raw_read` 读 ACP 调用轨迹，需要结果时用 `sf_raw_tool_result` 按 `tool_call_id` 从 LLM 轨迹还原该结果。用 `sf_wiki_list`、`sf_wiki_read` 查看 Wiki 草稿中的索引、日志、经验和证据。路径以共享工作区为基准，传入返回的 `next_offset` 可继续读取。
 
-维护者用 `sf_submit` 的结构化参数提交证据和经验页面、完整索引和本轮日志摘要。框架校验 YAML frontmatter、证据来源及索引完整性后再写入 Wiki。Skill 提案使用 `sf_skill_submit`，按技能名称创建或精确修改一个 `SKILL.md`，并在 `purpose` 中说明提案依据。框架将提案依据与验证结果记入 `skills/skill-history.md`。参数和补丁格式随工具定义提供，`AGENTS.md` 说明维护流程和页面规范。
+维护者先用 `sf_evidence_submit` 分批起草证据。`create_evidence` 提交完整的新页面，`update_evidence` 提交精确补丁。框架校验证据来源，返回草稿中可读取的 `evidence_paths`。维护者再从 `wiki/index.md` 定位相关活跃经验，按需读取并对比这些页面，最后用 `sf_submit` 提交经验改动、完整索引和本轮日志摘要。通过校验的证据草稿随这次更新一起发布。
 
-Dreaming 在批末审查整个 Wiki。经验整理和 Skill 提案都收到完整的活跃经验与 Skill ID，按需读取页面。经验整理处理未链接证据、合并重复模式和泛化适用范围。合并保留退役页和去向，存续页保留合并前的证据和反例。`decision.json` 的 `dreaming` 部分记录改动和整理前后的未链接证据。每次历史导入的目录列表构成一个批次。
+每个 Wiki 页的 frontmatter 都有一个与页面 ID 相同的 `index` 字段。普通页面使用去掉 `.md` 的文件名，Skill 使用其目录名。Skill 提案使用 `sf_skill_submit`，按技能名称创建或精确修改一个 `SKILL.md`，并在 `purpose` 中说明提案依据。框架将提案依据与验证结果记入 `skills/skill-history.md`。参数和补丁格式随工具定义提供，`AGENTS.md` 说明维护流程和页面规范。
 
-`dreaming` 会话用 `sf_wiki_lint` 扫描草稿中的孤立证据、孤立经验和缺少有效支持链接的经验。发现问题时先修链接，随后再合并经验或修改已有经验的状态与范围。会话可用 `sf_raw_tool_result` 按需核对证据。`skill` 会话先读 `wiki/skills/skill-history.md`，再用 `sf_wiki_list` 和 `sf_wiki_read` 阅读 Wiki 页面，用 `sf_skill_submit` 提交候选。候选可以引用历史经验，其证据和工具需适用于当前配置的验证环境。验证结束后，框架把接受或驳回、候选改动、引用、依据、平均分和比较纪录回写到 Skill 历史。启用 Skill 自进化时，即使关闭执行 Agent 的经验检索，框架也会摄入并整理 Wiki 经验供提案使用。
+Dreaming 在批末审查整个 Wiki。各阶段都收到完整的活跃经验与 Skill ID，按需读取页面。`lint` 处理未链接证据，`consolidate` 合并重复模式并泛化适用范围。合并保留退役页和去向，存续页保留合并前的证据和反例。`decision.json` 的 `dreaming` 部分记录改动和整理前后的未链接证据。每次历史导入的目录列表构成一个批次。
+
+框架发现孤立证据时，在经验整理前启动 `lint`，并在请求的 `orphan_evidence` 字段中提供证据页路径。会话用 `sf_wiki_read` 阅读这些页面，并用 `sf_raw_tool_result` 按需核对证据。`skill` 会话先读 `wiki/skills/skill-history.md`，再用 `sf_wiki_list` 和 `sf_wiki_read` 阅读 Wiki 页面，用 `sf_skill_submit` 提交候选。候选可以引用不同任务域和执行方式的经验，所需工具须有引用的活跃经验提供支持证据。验证结束后，框架把接受或驳回、候选改动、引用、依据、平均分和比较纪录回写到 Skill 历史。启用 Skill 自进化时，即使关闭执行 Agent 的经验检索，框架也会摄入并整理 Wiki 经验供提案使用。
 
 ```toml
 [maintainer]
@@ -400,11 +410,11 @@ api_key_env = "MAINTAINER_API_KEY"
 
 启用经验检索时提供 qmd 可执行文件。可以用 `npm install -g @tobilu/qmd@2.8.3` 安装，或在 `[learning]` 中设置 `qmd_binary`。框架在首次查询时启动本地 `qmd mcp` 标准输入输出进程，后续 Worker 共用该进程执行 Query 模式的混合检索，需要相应的本地模型。每次运行使用独立的临时索引，只有可检索的活跃经验发生变化时，才在任务组之间增量更新索引和嵌入。运行结束后框架关闭进程并清理临时索引。超过 QMD MCP 上限的 10 行检索子查询时，通过 CLI 执行该次 Query。
 
-`wiki/keywords.md` 只保留活跃经验引用的主题词。`wiki/archived-keywords.md` 保留退役页的原主题词和合并掉的主题词。两张表可以有相同的词，归档保留首次写入的说明。Dreaming 用 `sf_keyword_merge` 迁移活跃页上的同义词，用 `sf_experience_merge` 合并经验页，再通过 `sf_submit` 提交草稿。每个执行任务启动时，框架将同一 Wiki 修订的活跃词表放入上下文。执行者用 `vec:` 描述当前决策，有合适的主题词时再加一条 `lex:`。
+`wiki/keywords.md` 只保留活跃经验引用的主题词。`wiki/archived-keywords.md` 保留退役页的原主题词和失去活跃引用的主题词。两张表可以有相同的词，归档保留首次写入的说明。Dreaming 用 `sf_experience_merge` 合并经验页并为目标页选词，也可以用 `sf_submit` 的页面编辑更新活跃经验的 `keywords` 字段。框架根据编辑后的页面整理词表。每个执行任务启动时，框架将同一 Wiki 修订的活跃词表放入上下文。执行者用 `vec:` 描述当前决策，有合适的主题词时再加一条 `lex:`。
 
-执行 Agent 用 `sf_experience_search` 获取带 `path`、`applies_when`、`strategy`、`exceptions` 和 `required_tools` 的经验摘要。用 `sf_experience_read` 按 `entry_id` 读取完整 Wiki Markdown。启用证据访问并传入 `include_evidence: true` 时，结果还包含最近的支持证据页和反例页。
+执行 Agent 用 `sf_experience_search` 获取带 `path`、`applies_when`、`strategy`、`exceptions` 和 `required_tools` 的经验摘要。用 `sf_experience_read` 按 `entry_id` 读取经验页，Markdown 位于 `entry.content`。
 
-启用 Skills 时，框架按当前任务的作用域和可用工具筛出活跃的 Wiki Skills。Codex 后端在每次尝试的临时工作目录中注册这些 Skills，由 Codex 原生目录提供名称和描述。OpenAI Chat 后端在提示词中提供同一份目录。Agent 自主选择后，用 `sf_skill_read` 按目录中的名称读取当前 Wiki 版本的 `SKILL.md`。
+启用 Skills 时，框架按当前任务的可用工具筛选已发布的 Wiki Skills。Codex 后端在每次尝试的临时工作目录中注册这些 Skills，由 Codex 原生目录提供名称和描述。OpenAI Chat 后端在提示词中提供同一份目录。Agent 自主选择后，用 `sf_skill_read` 按目录中的名称读取当前 Wiki 版本的 `SKILL.md`。
 
 ```bash
 # 训练和最终测试使用同一实验目录
@@ -419,13 +429,13 @@ sf learn --config configs/learning-pilot.toml --from-run runs/acquisition-only \
   --attempt-dir 'runs/acquisition-only/knowledge/raw/<attempt-b>'
 ```
 
-- 训练尝试直接写入 `knowledge/raw/<attempt-id>/`。其中的 `result.json` 包含 run 指纹和 Raw 路径，`train/manifest.json` 记录 Raw 目录相对于训练目录的位置。旧运行可通过 `sf learn --from-run` 导入，轨迹文件按原字节归档，评分记录补充来源字段。经验页链接到证据页，证据页再链接到 Raw。缺失轨迹、评分器报错和传输失败的尝试仅归档，重复导入相同尝试只计一次证据。
+- 训练尝试直接写入 `knowledge/raw/<attempt-id>/`。其中的 `result.json` 保存 run 指纹、Raw 路径和任务序号。框架续跑或导入时按序号从 `train/manifest.json` 的任务列表恢复具体任务 ID。旧运行可通过 `sf learn --from-run` 导入，轨迹文件按原字节归档，评分记录补充来源字段。经验页链接到证据页，证据页再链接到 Raw。缺失轨迹、评分器报错和传输失败的尝试仅归档，重复导入相同尝试只计一次证据。
 - 在 `evolve` 或 `frozen` 中设置 `working_memory = true` 可为每次任务尝试启用独立的工作记忆。代理启动时用 `sf_memory_update` 记录任务的 `goal` 和当前 `subgoal`，切换子目标时提交新的 `subgoal`，需要回看时调用 `sf_memory_read`。工具调用记录在该次尝试的 `learning_events.jsonl`。
 - 每组执行任务固定它开始时读到的 Wiki 内容。`wiki/logs.md` 按 UTC 记录维护历史。用 `--resume` 继续时，框架复用已评分任务、分组输入、维护提案和发布记录，并核对 Wiki 修订。
-- 经验页和证据页用 `title` 概括主题。索引每行列出一条经验的标题、`active` 或 `retired` 状态、成功或失败类型、适用场景和策略。经验的触发信号和前置条件统一写入 `## Applies when`。
-- 经验默认用 `scope = "source"`，匹配来源的 `task_kind`（通常是 benchmark）和已记录的 `execution_kind`。`scope = "portable"` 允许跨任务域和执行方式检索。两种范围都要求目标任务提供全部 `required_tools`，执行 Agent 再按 `Applies when` 判断能否使用。已有经验的范围在 Dreaming 阶段修改。一个混合工作流可按顺序运行各 benchmark 的配置，并让它们使用同一个 `learning.root`。不同实验条件使用各自的知识目录。
-- 技能用 `experience_versions` 记录引用的经验和版本。创建或更新技能时，至少引用一条与验证范围兼容的活跃经验，且所列工具须由这类经验在验证范围内的证据支持。退役或其他范围的经验也可作为补充引用，用于追溯。
-- 每个候选 Skill 在验证集上做冻结评测，全部任务有可用评分且算术平均分**严格高于历史最高平均分**时才写入 Wiki。首次使用一套验证配置时，用当时的基线建立纪录。以后只跑候选，追平或低于纪录的候选不发布。纪录按 benchmark、验证任务与评测条件区分，保存在 `wiki/.state.json`。旧版配对评测结果仍保留在各自运行目录。
+- 经验页和证据页用 `title` 概括主题。索引每行列出一条经验的标题、`active` 或 `retired` 状态、适用场景和策略。经验的触发信号和前置条件统一写入 `## Applies when`。
+- 活跃经验和 Skill 可以跨任务域和执行方式使用。目标任务须提供全部 `required_tools`，执行 Agent 再按页面中的适用条件判断能否使用。一个混合工作流可按顺序运行各 benchmark 的配置，并让它们使用同一个 `learning.root`。不同实验条件使用各自的知识目录。
+- 技能用 `experience_versions` 记录引用的经验和版本。Skill 提案支持新建和修订，从 `active_skill_ids` 选择要修订的 Skill。创建或更新时，至少引用一条有支持证据的活跃经验。先读相关经验的 `required_tools`，按需追读支持证据。框架在提交时用引用的活跃经验及其支持证据校验 Skill 所需的工具。
+- 每个候选 Skill 在验证集上做冻结评测，全部任务有可用评分且算术平均分**大于或等于历史最高平均分**时写入 Wiki。首次使用一套验证配置时，用基线平均分作为门槛，后续只跑候选。高于纪录的候选会刷新纪录。纪录按 benchmark、验证任务与评测条件区分，保存在 `wiki/.state.json`。旧版配对评测结果仍保留在各自运行目录。
 - `runs/<name>/train/learning/batches/<index>/decision.json` 保存判定原因、候选逐题评分与平均分，以及判定前后的纪录。建立初始纪录时，也会保存基线逐题评分与平均分。
 - 冻结评测用 `mode = "frozen"`、目标工作区的 `learning.root` 和新的运行目录。Wiki 读取、证据回查和技能可分别开关。各组保留相同的验证任务、执行器与预算。
 
@@ -504,7 +514,7 @@ uv pip check --python "$(command -v python)"
 
 参考官方代码和文档：
 
-- [Codex App Server](https://developers.openai.com/codex/app-server)：原生 agent、动态工具、事件及使用量通知。动态工具目前属于实验接口，升级 CLI 后应重跑协议/真实任务验证。
+- [codex-acp](https://github.com/agentclientprotocol/codex-acp) 和 [MCP-over-ACP](https://agentclientprotocol.com/rfds/mcp-over-acp) 说明了会话接口、工具注册和双向调用。
 - [Codex Authentication](https://developers.openai.com/codex/auth)：账号与 API 登录。
 - [Codex Advanced Configuration](https://developers.openai.com/codex/config-advanced)：模型提供方、端点与按次配置。
 - [ALFWorld 官方仓库](https://github.com/alfworld/alfworld)：文本游戏与任务筛选；数据使用官方 0.4.2 release 的编译游戏文件。

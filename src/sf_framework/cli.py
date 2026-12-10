@@ -23,6 +23,7 @@ def parser():
     evaluate.add_argument("--base-url")
     evaluate.add_argument("--api-key-env")
     evaluate.add_argument("--codex-home", type=Path)
+    evaluate.add_argument("--codex-acp-binary", help="Path to the codex-acp executable")
     evaluate.add_argument("--reasoning-effort")
     evaluate.add_argument("--episodes", type=int)
     evaluate.add_argument("--all", action="store_true", help="Run the full configured split")
@@ -112,6 +113,7 @@ def main(argv=None):
                 "python": sys.version,
                 "python_executable": sys.executable,
                 "codex": shutil.which("codex"),
+                "codex_acp": shutil.which("codex-acp"),
                 "qmd": shutil.which("qmd"),
                 "java": shutil.which("java"),
             }
@@ -129,9 +131,11 @@ def main(argv=None):
                 except importlib.metadata.PackageNotFoundError:
                     report[package] = None
             if args.config:
+                from sf_framework.agents.codex import acp_binary
                 from sf_framework.registry import task_suite
 
                 config = load_config(args.config.resolve())
+                report["codex_acp"] = shutil.which(acp_binary(config.agent.codex_acp_binary))
                 suite = task_suite(config.task)
                 report["task"] = suite.metadata()
             print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -185,6 +189,8 @@ def main(argv=None):
                 setattr(config.agent, name, value)
         if args.codex_home:
             config.agent.codex_home = str(args.codex_home.expanduser().resolve())
+        if args.codex_acp_binary:
+            config.agent.codex_acp_binary = args.codex_acp_binary
         if config.agent.kind == "openai_chat":
             # This backend always uses API credentials, even when its task
             # settings were inherited from an account-authenticated Codex config.

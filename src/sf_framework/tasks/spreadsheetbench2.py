@@ -7,18 +7,21 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 from sf_framework.config import EvaluationConfig, ExecutionConfig, TaskConfig
 from sf_framework.core import EvaluationInput, Grade, fingerprint, sha256_file
 from sf_framework.execution import (
+    COMMAND_OUTPUT_LIMIT,
     WORKSPACE_TOOLS,
     WorkspaceExecution,
     WorkspaceSession,
+    _decode_command_output,
     resolve_docker_image,
 )
 
@@ -37,18 +40,27 @@ VIEW_XLSX_PROPERTIES = {
     "start_row": {"type": "integer", "minimum": 1, "description": "First row to show, inclusive."},
     "end_row": {"type": "integer", "minimum": 1, "description": "Last row to show, inclusive."},
 }
+VIEW_XLSX_TOOL = {
+    "name": "view_xlsx",
+    "description": "Inspect an Excel workbook. List its visible sheets, or read cell values and formulas in one sheet.",
+    "inputSchema": {
+        "type": "object",
+        "properties": VIEW_XLSX_PROPERTIES,
+        "required": ["file_path"],
+        "additionalProperties": False,
+    },
+}
+ARCHIVED_VIEW_XLSX_TOOL = {
+    **VIEW_XLSX_TOOL,
+    "description": (
+        "Inspect a read-only archived Excel workbook. Pass a knowledge-relative file_path, "
+        "such as raw/<attempt-id>/workspace/input/example.xlsx. Use list mode to find sheets "
+        "and specify a row range to read cell values and formulas."
+    ),
+}
 SPREADSHEET_TOOLS = [
     *WORKSPACE_TOOLS,
-    {
-        "name": "view_xlsx",
-        "description": "Inspect an Excel workbook. List its visible sheets, or read cell values and formulas in one sheet.",
-        "inputSchema": {
-            "type": "object",
-            "properties": VIEW_XLSX_PROPERTIES,
-            "required": ["file_path"],
-            "additionalProperties": False,
-        },
-    },
+    VIEW_XLSX_TOOL,
     {
         "name": "submit",
         "description": "Finish the task and submit the workbook saved at the requested output path.",
@@ -60,6 +72,82 @@ SPREADSHEET_TOOLS = [
         },
     },
 ]
+
+
+def _workbook_output_name(case_id: str) -> str:
+    return f"{case_id}_output.xlsx"
+
+
+def archived_workbook_paths(attempt: Path, task_id: str) -> dict[str, Path]:
+    """Locate the staged input and the grader's submission in a saved attempt."""
+    case_id = task_id.rsplit("/", 1)[-1]
+    if not case_id or Path(case_id).name != case_id or case_id in {".", ".."}:
+        return {}
+    workspace = attempt / "workspace"
+    input_dir = workspace / "input"
+    if workspace.is_symlink() or input_dir.is_symlink():
+        return {}
+    inputs = [
+        path for path in input_dir.glob("*")
+        if path.suffix.lower() in {".xlsx", ".xlsm"}
+        and not path.is_symlink() and path.is_file()
+    ]
+    paths = {"input_path": inputs[0]} if len(inputs) == 1 else {}
+    name = _workbook_output_name(case_id)
+    for directory in (workspace, workspace / "artifacts"):
+        output = directory / name
+        if not directory.is_symlink() and not output.is_symlink() and output.is_file():
+            paths["output_path"] = output
+            break
+    return paths
+
+
+def _view_xlsx_args(arguments: object) -> list[str]:
+    if not isinstance(arguments, dict) or arguments.keys() - VIEW_XLSX_PROPERTIES.keys():
+        raise ValueError("Provide view_xlsx arguments as an object with the supported fields.")
+    path = arguments.get("file_path")
+    mode = arguments.get("mode", "content")
+    sheet = arguments.get("sheet")
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("Provide a workbook path in file_path.")
+    if mode not in ("list", "content"):
+        raise ValueError("Set mode to list or content.")
+    if "sheet" in arguments and (not isinstance(sheet, str) or not sheet.strip()):
+        raise ValueError("Provide a nonempty sheet name.")
+    command = [f"--mode={mode}"]
+    if sheet is not None:
+        command.append(f"--sheet={sheet}")
+    for field in ("start_row", "end_row"):
+        if field in arguments:
+            value = arguments[field]
+            if type(value) is not int or value < 1:
+                raise ValueError(f"Provide a positive integer in {field}.")
+            command.append(f"--{field}={value}")
+    if "end_row" in arguments and arguments["end_row"] < arguments.get("start_row", 1):
+        raise ValueError("end_row must be greater than or equal to start_row.")
+    return [*command, "--", path]
+
+
+def view_archived_workbook(path: Path, arguments: dict) -> dict:
+    command = _view_xlsx_args({**arguments, "file_path": str(path)})
+    with TemporaryFile() as stdout, TemporaryFile() as stderr:
+        try:
+            result = subprocess.run(
+                [sys.executable, str(VIEW_XLSX), *command],
+                stdout=stdout, stderr=stderr, timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            return {"error": "Workbook inspection timed out. Request a smaller row range."}
+        stdout.seek(0)
+        stderr.seek(0)
+        payload = {
+            "exit_code": result.returncode,
+            "stdout": _decode_command_output(stdout.read(COMMAND_OUTPUT_LIMIT + 1)),
+            "stderr": _decode_command_output(stderr.read(COMMAND_OUTPUT_LIMIT + 1)),
+        }
+    if result.returncode:
+        payload["error"] = f"Workbook viewer exited with status {result.returncode}."
+    return payload
 
 # Invoke the official UNO batch function directly so inputs and goldens can be
 # recalculated too. Its directory CLI only selects files ending in output.xlsx.
@@ -132,7 +220,7 @@ class WorkbookCase:
 
     @property
     def output_name(self) -> str:
-        return f"{self.row['id']}_output.xlsx"
+        return _workbook_output_name(self.row["id"])
 
 
 class SpreadsheetBench2Suite:
@@ -256,14 +344,27 @@ def _run_workbook_job(docker: str, image_id: str, directory: Path, upstream: Pat
 
 
 class SpreadsheetBench2Session(WorkspaceSession):
+    archive_input_directory = Path("input")
     tools = SPREADSHEET_TOOLS
     finished_status = "agent_stopped"
+    max_continuations = 3
+    stop_on_tool_limit = True
     instructions = (
         "Use view_xlsx to inspect the workbook. List its visible sheets, then read relevant sheets "
         "and row ranges. Use sf_exec to run shell commands and make the requested edits. "
+        "Make exactly one tool call per step and wait for its result before the next call. "
+        "If you use exec to invoke tools, call only one registered tool per script. "
         "Preserve the workbook structure and formatting. Change only the cells required by the task. "
-        "Save the workbook at the requested output path, verify it, and call submit to finish."
+        "Save the workbook at the requested output path, verify it, and call submit to finish. "
     )
+
+    def continuation_prompt(self) -> str:
+        return (
+            "Continue the same task using the existing workbook. "
+            "If the workbook is already complete and verified, call submit with {} now. "
+            "Otherwise, continue working, making exactly one tool call per step and waiting "
+            "for its result before the next call."
+        )
 
     def _call(self, name: str, arguments: object) -> dict:
         if self.done:
@@ -275,32 +376,18 @@ class SpreadsheetBench2Session(WorkspaceSession):
             return {"submitted": True, "done": True}
         if name != "view_xlsx":
             return super()._call(name, arguments)
-        if not isinstance(arguments, dict) or arguments.keys() - VIEW_XLSX_PROPERTIES.keys():
-            return {"error": "Provide view_xlsx arguments as an object with the supported fields."}
-        path = arguments.get("file_path")
-        mode = arguments.get("mode", "content")
-        sheet = arguments.get("sheet")
-        if not isinstance(path, str) or not path.strip():
-            return {"error": "Provide a workbook path in file_path."}
-        if mode not in ("list", "content"):
-            return {"error": "Set mode to list or content."}
-        if "sheet" in arguments and (not isinstance(sheet, str) or not sheet.strip()):
-            return {"error": "Provide a nonempty sheet name."}
-        command = ["python", VIEW_XLSX_CONTAINER, f"--mode={mode}"]
-        if sheet is not None:
-            command.append(f"--sheet={sheet}")
-        for field in ("start_row", "end_row"):
-            if field in arguments:
-                value = arguments[field]
-                if type(value) is not int or value < 1:
-                    return {"error": f"Provide a positive integer in {field}."}
-                command.append(f"--{field}={value}")
-        if "end_row" in arguments and arguments["end_row"] < arguments.get("start_row", 1):
-            return {"error": "end_row must be greater than or equal to start_row."}
-        return super()._call("sf_exec", {"command": shlex.join([*command, "--", path])})
+        try:
+            command = _view_xlsx_args(arguments)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return super()._call("sf_exec", {
+            "command": shlex.join(["python", VIEW_XLSX_CONTAINER, *command]),
+        })
 
 
 class SpreadsheetBench2Execution(WorkspaceExecution):
+    memory_limit = "1536m"
+
     def __init__(self, config: ExecutionConfig):
         super().__init__(
             ExecutionConfig(config.kind, {"image": IMAGE, **config.options}),
@@ -355,7 +442,12 @@ class SpreadsheetBench2Evaluator:
         submission = episode.workspace / case.output_name
         if not submission.is_file() or submission.is_symlink():
             return Grade(
-                0.0, False, {"missing_output": True, "error_message": "output file not exist"}
+                0.0,
+                False,
+                {
+                    "missing_output": True,
+                    "error_message": f"No valid output workbook at the expected path: {submission.name}",
+                },
             )
 
         with TemporaryDirectory(prefix="sf-spreadsheet-grade-") as temp:

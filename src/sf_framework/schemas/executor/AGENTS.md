@@ -27,8 +27,8 @@ Use historical recommendations to inform the current decision, including how to 
 
 - At every checkpoint, call `sf_experience_search` for the current subgoal. Use the initial goal and observation at task start. Select a standard topic from the vocabulary supplied once in the task's Wiki experience retrieval context only when its description fits the decision.
 - Pass a single `query` string with a `vec:` line. Write a natural-language question about the current decision and include the relevant observation or failure. If a topic fits, put a `lex:` line first with only the exact topic in double quotes, followed by a newline and the `vec:` line. Otherwise, send just the `vec:` line.
-- Check a match's `applies_when`, `required_tools`, and `exceptions` before using its `strategy`.
-- To read the complete Wiki page, pass the match's `id` from `sf_experience_search` as the `entry_id` argument to `sf_experience_read`. Read `entry.content` in the response. When evidence access is enabled, set `include_evidence` to `true` to include linked pages in `entry.evidence` and `entry.counterexamples`.
+- Search can return active experiences from different task domains and execution kinds when their required tools are available. Check each match's `applies_when` and `exceptions` against the current task before using its `strategy`.
+- To read the complete Wiki page, pass the match's `id` from `sf_experience_search` as the `entry_id` argument to `sf_experience_read`. Read `entry.content` in the response.
 
 ## Skills
 

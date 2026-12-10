@@ -25,44 +25,43 @@ from sf_framework.qmd import (
 ENTRY_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 INDEX_LINK = re.compile(r"^- \[[^\]\n]+\]\((?P<path>experiences/[^\n()]+\.md)\): (?P<label>\S.*)$")
 SCHEMA_DIR = Path(__file__).with_name("schemas")
+DREAMING_PHASE_FILES = {
+    "lint": "repair_links.md",
+    "consolidate": "consolidate.md",
+    "skill": "skill.md",
+}
 SCOPE_FIELDS = ("task_kind", "execution_kind")
+WIKI_LAYOUT = 5
 
 
 def wiki_date() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
-def frontmatter(kind: str, title: str, date: str, **metadata) -> str:
+def frontmatter(kind: str, title: str, date: str, *, index: str, **metadata) -> str:
     tags = {"experience": "experiences", "evidence": "evidences"}.get(kind, kind)
-    values = {"type": kind, "title": title, "date": date, "tags": ["wiki", f"wiki/{tags}"]}
+    values = {"type": kind, "index": index, "title": title, "date": date, "tags": ["wiki", f"wiki/{tags}"]}
     values.update(metadata)
     lines = [f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in values.items()]
     return "---\n" + "\n".join(lines) + "\n---\n\n"
 
 
-def matches_scope(item: dict, context: dict) -> bool:
-    if item.get("scope") == "portable":
-        return True
-    return (
-        item["task_kind"] in {"*", context["task_kind"]}
-        and item.get("execution_kind") in (None, context.get("execution_kind"))
-    )
-
-
 def skill_markdown(skill: dict) -> str:
     header = frontmatter(
         "skill", skill.get("title", skill["id"]), skill.get("date", wiki_date()),
-        name=skill["id"], description=skill["description"],
-        experience_ids=list(skill["experience_versions"]),
+        index=skill["id"], name=skill["id"], description=skill["description"],
+        experience_ids=list(skill["experience_versions"]), required_tools=skill["required_tools"],
     )
     sections = [
         ("Applies when", skill["applies_when"]),
         ("Inputs", skill["inputs"]),
-        ("Tools", ", ".join(skill["required_tools"])),
         ("Procedure", "\n".join(f"{i}. {step}" for i, step in enumerate(skill["steps"], 1))),
-        ("Verification", skill["verification"]),
-        ("Fallback", skill["fallback"]),
     ]
+    sections.extend(
+        (title, skill[key])
+        for key, title in (("verification", "Verification"), ("fallback", "Fallback"))
+        if skill.get(key)
+    )
     return (
         header
         + "\n\n".join(f"## {name}\n\n{value}" for name, value in sections)
@@ -96,7 +95,6 @@ class Knowledge:
     archived_keywords: dict[str, str] = field(default_factory=dict)
 
     def data(self) -> dict:
-        # Preserve the content IDs of snapshots written before the journal existed.
         return {
             key: value for key, value in vars(self).items()
             if key not in {"journal", "pages", "evidences", "keywords", "archived_keywords"} or value
@@ -150,7 +148,7 @@ def wiki_log(journal: list[dict]) -> str:
                 lines.extend(("", skill["proposal_summary"]))
         sections.append("\n".join(lines))
     date = journal[0]["at"][:10] if journal else wiki_date()
-    return frontmatter("log", "Wiki maintenance log", date) + "\n\n".join(sections) + "\n"
+    return frontmatter("log", "Wiki maintenance log", date, index="logs") + "\n\n".join(sections) + "\n"
 
 
 def wiki_page(entry_id: str) -> str:
@@ -171,14 +169,11 @@ def evidence_id(ref: dict) -> str:
     )[:16]
 
 
-def wiki_entry(entry: dict) -> str:
+def wiki_entry(entry: dict, *, include_scope: bool = True) -> str:
     date = entry.get("date", wiki_date())
-    success = entry.get("success", entry["evidence"][0]["success"] if entry["evidence"] else True)
     header = frontmatter(
-        "experience", entry["title"], date, updated=entry.get("updated", date),
-        success=success,
-        scope=entry.get("scope", "source"), required_tools=entry["required_tools"],
-        status=entry["status"],
+        "experience", entry["title"], date, index=entry["id"], updated=entry.get("updated", date),
+        required_tools=entry["required_tools"], status=entry["status"],
         **({"keywords": entry["keywords"]} if "keywords" in entry else {}),
         **({"merged_into": entry["merged_into"]} if entry.get("merged_into") else {}),
     )
@@ -198,24 +193,23 @@ def wiki_entry(entry: dict) -> str:
         for ref in refs:
             attempt_id = ref["attempt_id"]
             call = f"[`{attempt_id}/{ref['tool_call_id']}`](../evidences/{evidence_id(ref)}.md)"
-            lines.append(f"- `{ref.get('task_kind', entry['task_kind'])}` {call}")
+            label = f"`{ref.get('task_kind', entry['task_kind'])}` " if include_scope else ""
+            lines.append(f"- {label}{call}")
         sections.append(f"## {heading}\n\n" + "\n".join(lines) + "\n")
     return header + "\n\n".join(sections) + "\n"
 
 
 def wiki_index_line(entry_id: str, entry: dict) -> str:
-    outcome = entry.get("success", entry["evidence"][0]["success"] if entry["evidence"] else True)
-    label = "Success pattern" if outcome else "Failure pattern"
     synopsis = " ".join(f"{entry['applies_when']} — {entry['recommendation']}".split())
     title = " ".join(entry["title"].split())
-    return f"- [{title}]({wiki_page(entry_id)}): {entry['status']} — {label} — {synopsis}"
+    return f"- [{title}]({wiki_page(entry_id)}): {entry['status']} — {synopsis}"
 
 
 def wiki_index(entries: dict[str, dict]) -> str:
     ordered = sorted(entries.items(), key=lambda item: (item[1]["title"].casefold(), item[0]))
     lines = [wiki_index_line(entry_id, entry) for entry_id, entry in ordered]
     return (
-        frontmatter("index", "Experience Wiki", wiki_date())
+        frontmatter("index", "Experience Wiki", wiki_date(), index="index")
         + "# Experience Wiki\n\n[Maintenance log](logs.md)\n\n" + "\n".join(lines) + "\n"
     )
 
@@ -247,7 +241,7 @@ def wiki_evidence_records(knowledge: Knowledge) -> dict[str, dict]:
     return records
 
 
-def evidence_markdown(ref: dict) -> str:
+def evidence_markdown(ref: dict, *, index: str) -> str:
     attempt, call = ref["attempt_id"], ref["tool_call_id"]
     title = f"Archived tool observation {call}"
     trace = ref.get("trajectory_file", "acp_trajectory.jsonl")
@@ -256,7 +250,7 @@ def evidence_markdown(ref: dict) -> str:
         if ref.get("archived") else f"`{attempt}/{call}`"
     )
     return (
-        frontmatter("evidence", title, wiki_date(), attempt_id=attempt, tool_call_id=call)
+        frontmatter("evidence", title, wiki_date(), index=index, attempt_id=attempt, tool_call_id=call)
         + f"# {title}\n\n## Observation\n\n{ref['observation']}\n\n"
         + f"## Why it matters\n\nCited in existing Wiki experience.\n\n{source}\n"
     )
@@ -273,9 +267,6 @@ def wiki_skill_history(journal: list[dict]) -> str:
         lines = [f"## {batch['at']} · {name} · {outcome}", "", skill["reason"]]
         if "action" in skill:
             lines.append(f"- Proposed `{skill['action']}` as version {skill['version']}.")
-        if scope := skill.get("validation_scope"):
-            context = ", ".join(f"`{key}={value}`" for key, value in scope.items() if value is not None)
-            lines.append(f"- Validation scope {context}.")
         if protocol := skill.get("validation_protocol"):
             lines.append(f"- Validation protocol `{protocol}`.")
             candidate = skill["candidate_mean_score"]
@@ -291,10 +282,10 @@ def wiki_skill_history(journal: list[dict]) -> str:
         elif "skill_diff" in skill:
             lines.extend(("", "The proposal repeated the published Skill text."))
         sections.append("\n".join(lines))
-    return frontmatter("skill-history", "Skill history", wiki_date()) + "\n\n".join(sections) + "\n"
+    return frontmatter("skill-history", "Skill history", wiki_date(), index="skill-history") + "\n\n".join(sections) + "\n"
 
 
-def wiki_documents(knowledge: Knowledge) -> dict[str, str]:
+def wiki_documents(knowledge: Knowledge, *, include_scope: bool = True) -> dict[str, str]:
     pages = {
         "logs.md": wiki_log(knowledge.journal),
         "skills/skill-history.md": wiki_skill_history(knowledge.journal),
@@ -302,11 +293,11 @@ def wiki_documents(knowledge: Knowledge) -> dict[str, str]:
     for key, entry in knowledge.entries.items():
         if not ENTRY_ID.fullmatch(key):
             raise ValueError(f"Invalid experience ID: {key}")
-        pages[wiki_page(key)] = wiki_entry(entry)
+        pages[wiki_page(key)] = wiki_entry(entry, include_scope=include_scope)
     for key, ref in wiki_evidence_records(knowledge).items():
         if not ENTRY_ID.fullmatch(key):
             raise ValueError(f"Invalid evidence ID: {key}")
-        pages[f"evidences/{key}.md"] = evidence_markdown(ref)
+        pages[f"evidences/{key}.md"] = evidence_markdown(ref, index=key)
     for key, skill in knowledge.skills.items():
         if not ENTRY_ID.fullmatch(key):
             raise ValueError(f"Invalid skill ID: {key}")
@@ -315,11 +306,11 @@ def wiki_documents(knowledge: Knowledge) -> dict[str, str]:
     index = pages.get("index.md")
     pages["index.md"] = index_with_status(index, knowledge.entries) if index else wiki_index(knowledge.entries)
     pages["keywords.md"] = frontmatter(
-        "keywords", "Active experience keywords", wiki_date(),
+        "keywords", "Active experience keywords", wiki_date(), index="keywords",
         terms=dict(sorted(knowledge.active_keywords.items())),
     )
     pages["archived-keywords.md"] = frontmatter(
-        "archived-keywords", "Archived experience keywords", wiki_date(),
+        "archived-keywords", "Archived experience keywords", wiki_date(), index="archived-keywords",
         terms=dict(sorted(knowledge.archived_keywords.items())),
     )
     return pages
@@ -335,44 +326,44 @@ class KnowledgeStore:
         self._indexed_documents: dict[str, str] = {}
         self._qmd_server: QmdMcp | None = None
         self._index_lock = RLock()
-        self._schemas: dict[str, str] = {}
+        self._schemas: dict[tuple[str, str], str] = {}
         if executor_schema is not None:
-            self._schemas["executor"] = executor_schema
+            self._schemas["executor", "AGENTS.md"] = executor_schema
 
-    def schema(self, role: str) -> str:
-        if role in self._schemas:
-            return self._schemas[role]
-        path = SCHEMA_DIR / role / "AGENTS.md"
+    def schema(self, role: str, *, filename: str = "AGENTS.md") -> str:
+        key = (role, filename)
+        if key in self._schemas:
+            return self._schemas[key]
+        path = SCHEMA_DIR / role / filename
         instructions = path.read_text(encoding="utf-8").strip()
         if not instructions:
             raise ValueError(f"Empty {role} schema: {path}")
-        self._schemas[role] = instructions
+        self._schemas[key] = instructions
         return instructions
 
+    def dreaming_schema(self, phase: str) -> str:
+        common = self.schema("dreaming")
+        workflow = self.schema("dreaming", filename=DREAMING_PHASE_FILES[phase])
+        return f"{common}\n\n{workflow}"
+
     def schema_hashes(self) -> dict[str, str]:
-        roles = (
-            ("executor", "maintainer", "dreaming")
-            if self.config.mode == "evolve" else ("executor",)
-        )
-        return {role: fingerprint(self.schema(role)) for role in roles}
+        hashes = {"executor": fingerprint(self.schema("executor"))}
+        if self.config.mode == "evolve":
+            hashes["maintainer"] = fingerprint(self.schema("maintainer"))
+            hashes["dreaming"] = fingerprint({
+                phase: self.dreaming_schema(phase) for phase in DREAMING_PHASE_FILES
+            })
+        return hashes
 
     def _current_state(self) -> dict:
-        state = self.wiki / ".state.json"
-        if state.is_file():
-            return json.loads(state.read_text())
-        legacy = self.root / "current.json"
-        if not legacy.is_file():
+        path = self.wiki / ".state.json"
+        if path.is_file():
+            state = json.loads(path.read_text())
+            if state.get("layout") == WIKI_LAYOUT:
+                return state
+        elif not (self.root / "current.json").is_file():
             return {"knowledge": {}}
-        previous = json.loads(legacy.read_text())
-        snapshot = previous["snapshot"]
-        if snapshot == Knowledge().id:
-            return {"knowledge": {}, "validation_best": previous.get("validation_best", {})}
-        if not re.fullmatch(r"[a-f0-9]{64}", snapshot):
-            raise ValueError("Invalid legacy knowledge snapshot ID")
-        data = json.loads((self.root / "snapshots" / snapshot / "snapshot.json").read_text())
-        if Knowledge(**data).id != snapshot:
-            raise ValueError("Legacy knowledge snapshot content changed")
-        return {"knowledge": data, "validation_best": previous.get("validation_best", {})}
+        raise ValueError(f"Unsupported Wiki layout in {self.root}; use a new knowledge directory")
 
     def validation_best(self, protocol: str) -> float | None:
         return self._current_state().get("validation_best", {}).get(protocol)
@@ -385,7 +376,7 @@ class KnowledgeStore:
 
     def initialize(self) -> None:
         state = self._current_state()
-        if state.get("layout") != 2 or not (self.wiki / "archived-keywords.md").is_file():
+        if "layout" not in state or not (self.wiki / "archived-keywords.md").is_file():
             knowledge = Knowledge(**state["knowledge"])
             self.publish(knowledge.id, knowledge)
 
@@ -419,24 +410,11 @@ class KnowledgeStore:
                 recorded = scores.get(protocol)
                 score = validation["best_mean_score"]
                 if validation["accepted"] and current != revision and recorded is not None:
-                    if score <= recorded:
+                    if score < recorded:
                         raise ValueError("Validation best changed during maintenance; start a new run")
                 scores[protocol] = score if recorded is None else max(score, recorded)
             self._write_pages(knowledge)
-            if state.get("layout") != 2:
-                old_pages = [
-                    self.wiki / f"{key}.md"
-                    for key in knowledge.entries
-                    if key not in {"index", "log", "logs"}
-                ]
-                old_pages.extend((self.wiki / "log.md", self.wiki / "entries" / "log.md"))
-                for page in old_pages:
-                    if page.is_file():
-                        archived = self.root / ".legacy-wiki" / page.relative_to(self.wiki)
-                        archived.parent.mkdir(parents=True, exist_ok=True)
-                        if not archived.exists():
-                            page.replace(archived)
-            state["layout"] = 2
+            state["layout"] = WIKI_LAYOUT
             state["knowledge"] = knowledge.data()
             write_json(self.wiki / ".state.json", state)
         return revision

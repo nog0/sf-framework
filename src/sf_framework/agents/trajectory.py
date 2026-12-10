@@ -49,6 +49,24 @@ def _tool_result_preview(content: str) -> str:
     return f"{content[:head_size]}…{content[-tail_size:]}"
 
 
+def _tool_payload(text: str) -> dict | None:
+    value = json.loads(text)
+    if isinstance(value, dict):
+        content, structured = value.get("content"), value.get("structuredContent")
+        # Codex Code Mode can print the MCP envelope. Check that its text
+        # content represents the same payload before treating it as an envelope.
+        if isinstance(content, list) and isinstance(structured, dict) and len(content) == 1:
+            block = content[0]
+            if isinstance(block, dict) and block.get("type") == "text":
+                try:
+                    if json.loads(block.get("text", "")) == structured:
+                        return structured
+                except (TypeError, ValueError):
+                    pass
+        return value
+    return None
+
+
 def _model_tool_outputs(
     messages: list[dict] | None,
 ) -> dict[tuple[str, str], tuple[int, int | None] | None]:
@@ -70,7 +88,7 @@ def _model_tool_outputs(
             if not isinstance(text, str):
                 continue
             try:
-                payload = json.loads(text)
+                payload = _tool_payload(text)
             except ValueError:
                 continue
             if isinstance(payload, dict):
@@ -90,8 +108,8 @@ def resolve_tool_result(event: dict, llm_trajectory: dict) -> dict | None:
             raise ValueError("Tool result reference indices must be nonnegative")
         _, content = _tool_output(llm_trajectory["messages"][message_index])
         text = content if content_index is None else content[content_index]["text"]
-        payload = json.loads(text)
-        if not isinstance(payload, dict):
+        payload = _tool_payload(text)
+        if payload is None:
             raise ValueError("Referenced tool result is not a JSON object")
         return payload
     if ref["source"] == "tool_results":

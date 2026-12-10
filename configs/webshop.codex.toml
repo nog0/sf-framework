@@ -11,10 +11,10 @@ auth = "chatgpt"
 model = "gpt-6-luna"
 reasoning_effort = "medium"
 timeout_seconds = 1800
-max_tool_calls = 400
+max_tool_calls = 800
 
 [run]
-workers = 1
+workers = 4
 output = "../runs/webshop-codex-luna-medium"
 episodes = 1
 max_steps = 100

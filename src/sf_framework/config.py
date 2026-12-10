@@ -27,7 +27,7 @@ class AgentConfig:
     kind: str = "codex"
     model: str | None = None
     auth: str = "existing"
-    codex_binary: str = "codex"
+    codex_acp_binary: str = "codex-acp"
     codex_home: str | None = None
     provider: str | None = None
     base_url: str | None = None
@@ -36,6 +36,7 @@ class AgentConfig:
     timeout_seconds: float = 1800
     max_model_calls: int = 200
     max_tool_calls: int = 400
+    max_total_tool_calls: int | None = None
     temperature: float | None = None
     options: dict[str, Any] = field(default_factory=dict)
 
@@ -69,7 +70,6 @@ class LearningConfig:
     working_memory: bool = False
     experience: bool = True
     skills: bool = True
-    evidence: bool = True
     root: str = "knowledge"
     qmd_binary: str = "qmd"
     qmd_mode: str = "query"
@@ -133,8 +133,15 @@ class Config:
         for name, settings in agents:
             if settings.auth not in {"existing", "chatgpt", "api_key", "provider"}:
                 raise ValueError(f"{name}.auth must be existing, chatgpt, api_key or provider")
-            if min(settings.timeout_seconds, settings.max_model_calls, settings.max_tool_calls) <= 0:
+            if min(settings.timeout_seconds, settings.max_model_calls) <= 0:
                 raise ValueError("Agent budgets must be positive")
+            if type(settings.max_tool_calls) is not int or settings.max_tool_calls < 1:
+                raise ValueError(f"{name}.max_tool_calls must be a positive integer")
+            if settings.max_total_tool_calls is not None and (
+                type(settings.max_total_tool_calls) is not int
+                or settings.max_total_tool_calls < settings.max_tool_calls
+            ):
+                raise ValueError(f"{name}.max_total_tool_calls must be an integer >= max_tool_calls")
             if settings.kind == "openai_chat" and not settings.model:
                 raise ValueError("openai_chat requires an explicit model")
             if settings.base_url and not settings.base_url.startswith(("http://", "https://")):

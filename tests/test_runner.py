@@ -1,11 +1,17 @@
 import json
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from test_core import CounterEnv
 
 import sf_framework.runner as runner
-from sf_framework.config import Config, load_config
-from sf_framework.core import AgentResult, Grade
+from sf_framework.config import Config, EvaluationConfig, LearningConfig, load_config
+from sf_framework.core import AgentResult, EpisodeSession, Grade
+from sf_framework.execution import WorkspaceSession
+from sf_framework.experience import archive_attempt
+from sf_framework.knowledge import Knowledge, KnowledgeStore
 
 
 class Suite:
@@ -29,6 +35,56 @@ class Driver:
         self.calls += 1
         session.call("sf_step", {"action": "finish"})
         return AgentResult("completed", model="fake-test-model")
+
+
+@pytest.mark.parametrize("produce_artifacts", [False, True])
+def test_training_archives_workspace_after_scoring(tmp_path, monkeypatch, produce_artifacts):
+    def start(suite, task_id, attempt, max_steps, stop_event, label):
+        workspace = attempt / "workspace"
+        workspace.mkdir()
+        (workspace / "source.txt").write_text("original")
+        (workspace / "untouched.txt").write_text("resource")
+        session = WorkspaceSession(task_id, workspace, "Build", "docker", "test", 30, stop_event, label)
+        monkeypatch.setattr(session, "close", lambda: None)
+        return session
+
+    def execute(session, attempt):
+        workspace = session.workspace
+        assert (workspace / "source.txt").read_text() == "original"
+        if produce_artifacts:
+            (workspace / "source.txt").write_text("modified")
+            (workspace / "build").mkdir()
+            (workspace / "build/result.txt").write_text("deliverable")
+        return AgentResult("completed")
+
+    training = tmp_path / "train"
+    knowledge = tmp_path / "knowledge"
+    training.mkdir()
+    config = LearningConfig(mode="evolve", root=str(knowledge), experience=False, skills=False)
+    result = runner._execute_episode(
+        object(), SimpleNamespace(start=start), EvaluationConfig("file_text", {
+            "path": "build/result.txt" if produce_artifacts else "source.txt",
+            "expected": "deliverable" if produce_artifacts else "original",
+        }), lambda: SimpleNamespace(run=execute), 0, "a", 1, None, training, Event(),
+        learning=(config, KnowledgeStore(config), Knowledge()),
+        progress=runner.RunProgress("test", 1, 1, {}), training=(knowledge, "run-fingerprint"),
+    )
+
+    assert result["success"] and result["workspace_archived"]
+    attempt = knowledge / result["attempt_directory"]
+    manifest = {"fingerprint": "run-fingerprint", "learning": {"raw_directory": "../knowledge/raw"}}
+    imported = archive_attempt(tmp_path / "imported/raw", training, manifest, result)
+    for root in (attempt, imported):
+        workspace = root / "workspace"
+        assert (workspace / "input/source.txt").read_text() == "original"
+        assert (workspace / "input/untouched.txt").read_text() == "resource"
+        assert not (workspace / "source.txt").exists()
+        assert not (workspace / "artifacts/untouched.txt").exists()
+        if produce_artifacts:
+            assert (workspace / "artifacts/source.txt").read_text() == "modified"
+            assert (workspace / "artifacts/build/result.txt").read_text() == "deliverable"
+        else:
+            assert not (workspace / "artifacts").exists()
 
 
 def test_resume_and_manifest_reject_changed_conditions(tmp_path, monkeypatch):
@@ -71,6 +127,8 @@ def test_evaluator_can_change_the_grade_without_changing_execution(tmp_path, mon
     config.evaluation.options = {"score": 0.25}
     result = runner.run(config)["results"][0]
     assert result["terminated"] and result["stopped_reason"] == "terminal"
+    assert result["execution_tool_calls"] == result["tool_calls"] == 1
+    assert result["learning_tool_calls"] == 0
     assert result["score"] == 0.25 and not result["success"]
     assert result["evaluation"]["status"] == "completed"
     config.evaluation.options["score"] = 0.5
@@ -154,6 +212,69 @@ def test_partial_agent_failure_is_preserved_and_retry_is_separate(tmp_path, monk
     assert retried["success"] and retried["steps"] == 1
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("phase", ["prepare", "cleanup", "finalize", "persist"])
+def test_one_task_failure_does_not_stop_the_run(tmp_path, monkeypatch, workers, phase):
+    config = Config()
+    config.agent.kind = "fake"
+    config.run.output = str(tmp_path / "run")
+    config.run.episodes = 2
+    config.run.workers = workers
+    episode = Path(config.run.output) / "episodes/00000"
+    inject = True
+    real_mkdir = Path.mkdir
+    real_close = EpisodeSession.close
+    real_result = EpisodeSession.execution_result
+    real_write = runner.write_json
+
+    def mkdir(path, *args, **kwargs):
+        if inject and phase == "prepare" and path == episode / "attempt_001":
+            raise OSError("attempt directory unavailable")
+        return real_mkdir(path, *args, **kwargs)
+
+    def close(session):
+        real_close(session)
+        if inject and phase == "cleanup" and session.task_id == "a":
+            raise RuntimeError("task cleanup failed")
+
+    def execution_result(session, outcome):
+        if inject and phase == "finalize" and session.task_id == "a":
+            raise ValueError("cannot build result")
+        return real_result(session, outcome)
+
+    def write(path, value):
+        if inject and phase == "persist" and path == episode / "result.json":
+            raise OSError("episode result unavailable")
+        return real_write(path, value)
+
+    driver = Driver()
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    monkeypatch.setattr(EpisodeSession, "close", close)
+    monkeypatch.setattr(EpisodeSession, "execution_result", execution_result)
+    monkeypatch.setattr(runner, "write_json", write)
+    monkeypatch.setattr(runner, "task_suite", lambda _: Suite())
+    monkeypatch.setattr(runner, "agent", lambda _: driver)
+
+    summary = runner.run(config)
+    failed, other = summary["results"]
+    assert summary["complete"] and not summary["execution"]["interrupted"]
+    assert failed["agent_status"] == "error"
+    assert "kind" not in failed["evaluation"]
+    assert other["task_id"] == "b" and other["success"]
+    if phase == "prepare":
+        assert "attempt directory unavailable" in failed["error"]
+    else:
+        assert failed["evaluation"]["status"] == "completed" and failed["score"] == 1
+    assert runner.run(config, resume=True)["results"] == summary["results"]
+
+    previous_calls = driver.calls
+    inject = False
+    retried = runner.run(config, resume=True, retry_errors=True)
+    assert retried["agent_statuses"] == {"completed": 2}
+    assert retried["execution"]["new_results"] == 1
+    assert driver.calls == previous_calls + 1
+
+
 def test_config_paths_and_unknown_fields(tmp_path):
     p = tmp_path / "configs" / "test.toml"
     p.parent.mkdir()
@@ -225,3 +346,13 @@ def test_output_lock_rejects_concurrent_run(tmp_path):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(ValueError, match="Another evaluation"):
             runner.run(config)
+
+
+def test_total_tool_call_budget_cannot_be_lower_than_execution_budget():
+    config = Config()
+    config.agent.max_tool_calls = 100
+    config.agent.max_total_tool_calls = 99
+    with pytest.raises(ValueError, match="max_total_tool_calls"):
+        config.validate()
+    config.agent.max_total_tool_calls = 100
+    config.validate()

@@ -13,7 +13,7 @@ from pathlib import Path
 from sf_framework.agents.trajectory import AgentTrajectory, ModelCall
 from sf_framework.config import AgentConfig
 from sf_framework.core import AgentResult, EpisodeCancelled, ToolSession
-from sf_framework.learning_session import LearningSession, call_tool
+from sf_framework.learning_session import LearningSession, ToolCallBudget, call_tool
 
 
 class ChatAgent:
@@ -27,6 +27,10 @@ class ChatAgent:
         if not key:
             raise ValueError(f"Set {self.config.api_key_env} for this endpoint")
         deadline = time.monotonic() + self.config.timeout_seconds
+        budget = ToolCallBudget(session, self.config)
+        continuation = getattr(budget.execution, "continuation_prompt", None)
+        max_continuations = getattr(budget.execution, "max_continuations", None)
+        continuations = 0
         instructions = session.instructions
         if isinstance(session, LearningSession) and session.available_skills:
             catalog = {
@@ -114,14 +118,29 @@ class ChatAgent:
                         result.status = "interrupted"
                         return result
                     if not message.tool_calls:
-                        result.status = session.finished_status
-                        break
+                        if continuation is None or session.done:
+                            result.status = session.finished_status
+                            break
+                        if reason := budget.stop_reason():
+                            result.status = reason
+                            break
+                        if result.model_calls >= self.config.max_model_calls:
+                            break
+                        if max_continuations is not None and continuations >= max_continuations:
+                            result.status = "continuation_limit"
+                            break
+                        prompt = continuation()
+                        messages.append({"role": "user", "content": prompt})
+                        trajectory.message("user", prompt)
+                        continuations += 1
+                        final_response = None
+                        continue
                     for call in message.tool_calls:
                         if session.stop_event.is_set():
                             result.status = "interrupted"
                             return result
-                        if session.tool_calls >= self.config.max_tool_calls:
-                            result.status = "tool_call_limit"
+                        if reason := budget.stop_reason(call.function.name):
+                            result.status = reason
                             return result
                         try:
                             args = json.loads(call.function.arguments)
@@ -154,6 +173,9 @@ class ChatAgent:
                         )
                         if session.done:
                             result.status = "completed"
+                            return result
+                        if reason := budget.stop_reason_after_call():
+                            result.status = reason
                             return result
         finally:
             trajectory.save(output, calls, last_messages, final_response)

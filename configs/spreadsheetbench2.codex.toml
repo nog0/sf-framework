@@ -20,7 +20,8 @@ model = "gpt-6-luna"
 reasoning_effort = "medium"
 timeout_seconds = 1200
 max_model_calls = 80
-max_tool_calls = 100
+max_tool_calls = 50
+max_total_tool_calls = 100
 
 [run]
 episodes = 1
